@@ -120,7 +120,7 @@ def main():
                              '{"model":"quartz","messages":[{"role":"user","content":"x"}]}')
         check("POST without a key is a 401", code in (401, 0), "got %s" % code)
 
-        # The plan names /stats in the gate. It is a W2 endpoint, and the check answers it
+        # The access gate names /stats too. It is a later endpoint, and the check answers it
         # before the dispatcher: a 401, not a 404 — an endpoint that is coming cannot be
         # probed unauthenticated.
         code, _, _ = request(port, "GET", "/stats")
