@@ -5,6 +5,7 @@ import argparse
 import base64
 import codecs
 import ctypes
+import hmac
 import json
 import re
 import os
@@ -41,7 +42,81 @@ def env_int(name, default):
     except ValueError:
         sys.exit("%s=%s: not a number" % (name, v))
 
+
+# The access key. QZ_API_KEY_FILE names a file holding one key, the shape a key on a shared
+# machine should take: the file can go to 600, while an environment is readable through
+# /proc by whoever can read the process. QZ_API_KEY is the key itself, for a test. Neither
+# set: the server answers unauthenticated, as it always did, and says so as it starts.
+def api_key():
+    path = env_str("QZ_API_KEY_FILE")
+    if path:
+        try:
+            with open(path) as f:
+                key = f.readline().strip()
+        except OSError as e:
+            sys.exit("QZ_API_KEY_FILE=%s: %s" % (path, e))
+        if not key:
+            sys.exit("QZ_API_KEY_FILE=%s: the file holds no key" % path)
+        return key
+    return env_str("QZ_API_KEY")
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+# The password of a Basic credential, "" when the blob is not one.
+#
+# A browser cannot put a bearer token on a page load, so the key is also taken as the
+# password of HTTP Basic: the browser asks for it once and then sends the credential with
+# every request the page makes — the document, its scripts, its fetches. The user name is
+# nobody's to use, so it is not compared; the password is the key, compared in constant
+# time like everywhere else here. A blob that is not base64, or without the separating
+# colon, yields "" — that is a 401, never a traceback.
+def basic_password(blob):
+    try:
+        text = base64.b64decode(blob, validate=True).decode("utf-8", "replace")
+    except ValueError:                       # binascii.Error is a ValueError
+        return ""
+    return text.partition(":")[2]            # the first colon splits; a password may hold more
+
+
+# The web UI, served by this server. It sits next to the server file, so a container that
+# already mounts the tree needs no second mount; deployment puts the files here, the server
+# only ever reads them. No key, no model, no rebuild: the UI is Python-side work.
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+def web_file(url_path):
+    """The file inside WEB_DIR that a request path names, or None when it names none.
+
+    The path is unquoted first, so `%2e%2e` is judged as the `..` it means. `..` is refused
+    before the filesystem is asked, and the answer is judged on the *resolved* path: a join
+    that leaves the tree — through a symlink, through an absolute `/etc/passwd` after
+    `/static/` — is refused as well. A directory is not a file, so there is no listing.
+    """
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url_path).path)
+    if path in ("/", ""):
+        path = "/index.html"                      # the root is the UI, nothing is listed
+    rel = path[len("/static/"):] if path.startswith("/static/") else path.lstrip("/")
+    if not rel or any(part == ".." for part in rel.split("/")):
+        return None
+    base = os.path.realpath(WEB_DIR)
+    found = os.path.realpath(os.path.join(base, rel))
+    if found != base and not found.startswith(base + os.sep):
+        return None
+    return found if os.path.isfile(found) else None
 
 
 class QzStats(ctypes.Structure):
@@ -776,6 +851,7 @@ class Handler(BaseHTTPRequestHandler):
     eng = None
     args = None
     model_id = "quartz"
+    key = None                               # the access key (api_key()); None: no token asked for
     sent_head = False                      # a response head is out: no second one
     # the previous prompt per session, for the `common` trace metric: bounded, the oldest
     # session drops first
@@ -802,7 +878,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):
         log(fmt % a)
 
-    def _json(self, code, obj):
+    def _json(self, code, obj, extra=()):
         if self.sent_head:                   # a stream is out: its head cannot be sent again
             self.close_connection = True
             return
@@ -810,6 +886,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            for name, value in extra:        # a response head may carry more than the type
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.sent_head = True
@@ -817,22 +895,94 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:                      # the client is gone: nothing left to tell it
             self.close_connection = True
 
-    def _err(self, code, msg):
-        self._json(code, {"error": {"message": msg, "type": "invalid_request_error", "code": code}})
+    def _err(self, code, msg, extra=()):
+        self._json(code, {"error": {"message": msg, "type": "invalid_request_error", "code": code}}, extra)
+
+    def _file(self, code, body, ctype):
+        """A body that is not JSON: the UI and its files. `no-store` because a browser must
+        not hold an old UI against a server that has moved on; the UI is small enough to
+        come back on every load, and a stale page on a shared machine is the worse price."""
+        if self.sent_head:
+            self.close_connection = True
+            return
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.sent_head = True
+            self.wfile.write(body)
+        except OSError:                      # the client is gone: nothing left to tell it
+            self.close_connection = True
+
+    def _static(self, url_path):
+        """Serve one file of the UI. A path that names nothing is a 404 with the server's own
+        error shape, so the browser's console and our own fetch() read the same answer."""
+        found = web_file(url_path)
+        if found is None:
+            return self._err(404, "not found")
+        try:
+            with open(found, "rb") as f:
+                body = f.read()
+        except OSError:                      # unreadable is a server fault, not a missing file
+            log("static: %s: %s" % (found, traceback.format_exc()))
+            return self._err(500, "the file could not be read")
+        ctype = CONTENT_TYPES.get(os.path.splitext(found)[1].lower(), "application/octet-stream")
+        self._file(200, body, ctype)
+
+    # The paths a key is not asked for: liveness, which answers a status and the card count
+    # and nothing of a session. A watchdog should reach it without a secret.
+    _OPEN_PATHS = ("/health", "/v1/health")
+
+    def _authorized(self):
+        """The token check, in front of every endpoint. No key configured: every request
+        passes, as it always did. A key is never compared with ==: that stops at the first
+        difference, and a timing ladder over the network makes an oracle out of a guess."""
+        if Handler.key is None:
+            return True
+        if urllib.parse.urlsplit(self.path).path in Handler._OPEN_PATHS:
+            return True
+        head = self.headers.get("Authorization") or ""
+        name, _, rest = head.partition(" ")   # the scheme names the shape of the rest
+        if name.lower() == "bearer":
+            got = rest.strip()
+        elif name.lower() == "basic":
+            got = basic_password(rest.strip())
+        else:
+            got = self.headers.get("X-API-Key") or ""
+        return hmac.compare_digest(got.strip(), Handler.key)
+
+    def _unauthorized(self, body_unread):
+        self._err(401, "a key is required: `Authorization: Bearer <key>`, `X-API-Key`, "
+                      "or HTTP Basic with the key as the password",
+                  [("WWW-Authenticate", 'Bearer realm="quartz"'),
+                   ("WWW-Authenticate", 'Basic realm="quartz"')])
+        if body_unread:                      # the body is still on the wire: no keep-alive
+            self.close_connection = True
 
     def do_GET(self):
         self.sent_head = False               # one handler instance serves a kept-alive connection's requests
+        if not self._authorized():
+            return self._unauthorized(False)
         if self.path in ("/health", "/v1/health"):
             self._json(200, {"status": "ok", "cards": self.args.tp})
         elif self.path == "/v1/models":
             self._json(200, {"object": "list", "data": [{"id": self.model_id, "object": "model",
                                                          "owned_by": "quartz", "max_ctx": self.eng.max_ctx}]})
+        elif urllib.parse.urlsplit(self.path).path in ("/", "/index.html") \
+                or urllib.parse.urlsplit(self.path).path.startswith("/static/"):
+            # The UI. Only these paths are new: the endpoints above keep matching the request
+            # path exactly, query string included, as they always did.
+            return self._static(self.path)
         else:
             self._err(404, "not found")
 
     def do_POST(self):
         self.sent_head = False               # as in do_GET: the response about to go out is this request's
         try:
+            if not self._authorized():       # before the body: a denied request never reaches the engine
+                return self._unauthorized(True)
             req = self._body()
             if self.path == "/v1/chat/completions":
                 return self._complete(req, chat=True)
@@ -1446,6 +1596,10 @@ def main():
     args = ap.parse_args()
     if args.max_ctx < 1024:
         ap.error("--max-ctx must be at least 1024")
+    Handler.key = api_key()                  # read before the model load: a key file that is unreadable fails here, not minutes later
+    if Handler.key is None and args.host not in ("127.0.0.1", "localhost", "::1"):
+        log("warning: bound to %s with no key set (QZ_API_KEY_FILE / QZ_API_KEY): everyone who can "
+            "reach this port can run the model" % args.host)
     if args.lib is None:
         args.lib = os.path.join(REPO, "build/bin/libquartz.so" if args.tp == 2 else "build/tp4/libquartz.so")
     if args.tp != 2 and args.mmproj:
@@ -1494,7 +1648,8 @@ def main():
         time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(bool(args.drafter) or bool(Handler.eng.info.dspine)), " + vision" if args.mmproj else "",
         " | %d cards" % args.tp if args.tp != 2 else "",
         " | link " + start.link if start.link else "",
-        args.host, args.port, " | trace " + TRACE if TRACE else ""))
+        args.host, args.port,
+        (" | key" if Handler.key else " | no key") + (" | trace " + TRACE if TRACE else "")))
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     tell_supervisor(b"1")                    # the supervisor stops waiting
     httpd.serve_forever()
