@@ -13,6 +13,35 @@ the ones that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Ink
 | `POST` | `/v1/completions` | Plain text, or a list of token ids as `prompt` |
 | `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for every architecture |
 | `GET` | `/health`, `/v1/health` | Liveness |
+| `GET` | `/`, `/static/<file>` | The web UI, from `quartz/server/web/` |
+
+With a key set (`QZ_API_KEY_FILE` / `QZ_API_KEY`, see
+[configuration](configuration.md)), every endpoint above but the two liveness paths asks
+for it: `Authorization: Bearer <key>`, with `X-API-Key` accepted as the plain form. A
+request without it is a 401 that never reaches the engine, and a POST is denied before
+its body is read, so that connection closes. With no key set the server answers every
+request, as it always did.
+
+A 401 answers with both `WWW-Authenticate: Bearer realm="quartz"` and
+`WWW-Authenticate: Basic realm="quartz"`. **HTTP Basic is accepted as a third form** — the
+key as the password, the user name not compared — because a browser cannot put a bearer
+header on a page load: it asks once and then sends the credential with every request the
+page makes, its document, its scripts, its `fetch` calls. A credential that is not base64,
+or carries no separating colon, is a 401. The password is compared in constant time, like
+the bearer token, and never appears in a log line. Over plain http the credential crosses
+the network in base64, exactly as a bearer token does: both want a tunnel or TLS beyond a
+trusted network.
+
+## Web UI
+
+`GET /` answers `quartz/server/web/index.html`, `GET /static/<file>` a file from that same
+directory: the server serves its own UI, so a container that mounts the tree needs no
+second mount. The type comes from the extension, every file answer carries
+`Cache-Control: no-store`, and a directory is never listed. The request path is unquoted,
+`..` is refused, and the resolved path has to stay inside `web/` — a symlink out of it
+answers 404. The UI is not a liveness path, so the key is asked for in front of it like in
+front of every endpoint. Nothing here touches the engine, and no rebuild is needed: the UI
+is Python-side work laid next to the server file.
 
 ## Request fields
 
