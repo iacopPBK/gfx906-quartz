@@ -1762,6 +1762,7 @@ private:
         swap_hk.boundary = message_start;
         // a yielded sequence resumes exact only from its own rows (no page binds at phase 1)
         if (q40_yield_enabled()) swap_hk.min_host_rows = 1;
+        swap_hk.entered = [this] { sched.swap_done(); };   // a resume's quantum starts after the swap
         swap_hk.restore_blob = [this](int i, const char * b, int, qz_pcache::slot & sn) {
             const size_t rb = QR_RECURRENT * sizeof(float);
             const size_t hb = engine.use_mtp ? HCD * sizeof(float) : 0;

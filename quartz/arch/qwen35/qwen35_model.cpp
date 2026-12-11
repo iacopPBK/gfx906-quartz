@@ -237,6 +237,7 @@ static void qz_pf_setup(q35_ctx * c) {
             // the swap policy's model pieces: the message boundary, and the entry blob
             // (dn then cs) into the pcache slot at the restore point, host to host
             c->swap_hk.boundary = QZ_IM_START;
+            c->swap_hk.entered = [c] { c->sched.swap_done(); };   // a resume's quantum starts after the swap
             c->swap_hk.restore_blob = [c](int i, const char * b, int, qz_pcache::slot & sn) {
                 const size_t dn = qz_dn_bytes(c->eng), cs = qz_cs_bytes(c->eng);
                 memcpy(sn.host[i][0], b, dn);

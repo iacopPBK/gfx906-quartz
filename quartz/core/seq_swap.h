@@ -37,6 +37,9 @@ struct qz_seq_swap_hooks {
     std::function<void(int c, const char * blob, int pos, qz_pcache::slot & sn)> restore_blob;
     // after the blobs: sync and bookkeeping (null: the blobs went to the slot, host to host)
     std::function<void(int pos)> restored;
+    // qz_seq_enter's end, the swap (the resident out, the stored history in) done: the
+    // scheduler restarts a resumed slice's quantum here (null: nobody to tell)
+    std::function<void()> entered;
 };
 
 // The phase 1 swap-out: the resident sequence (pc.keys, the previous request) is saved

@@ -421,6 +421,22 @@ private:
     }
 
 public:
+    // the arch, on the engine thread, once the running request's swap is done (the
+    // previous sequence saved, this one's history loaded: qz_seq_enter's end). A resumed
+    // solo slice's quantum restarts here, and a yield the watchdog raised during the swap
+    // is retired: a swap-in longer than the quantum used to leave the flag up before the
+    // first round, so the resume yielded with 0 tokens, and two such requests took turns
+    // swapping without ever decoding. The first emit no longer rearms after this (the
+    // emit wrapper keeps that for an arch that does not call here). A batch slice keeps
+    // its quantum as it is.
+    void swap_done() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!cur || !cur->q_rearm) return;
+        cur->q_rearm = false;
+        slice_t0 = std::chrono::steady_clock::now();
+        if (q_rounds <= 0 && clear_yield_ctx) clear_yield_ctx();
+    }
+
     // the batch driver between rounds (engine thread): up to `room` queued batchable
     // requests move into the running batch, wrapped as the batch members are. Empty when
     // the arch's batch takes no joiners.

@@ -349,6 +349,7 @@ struct ink2_ctx : qz_ctx {
         // the swap policy's model pieces: the ring window a snapshot / restore point needs,
         // and the entry blob into the slot plus the SWA window back into the rings
         swap_hk.boundary = END_MESSAGE;
+        swap_hk.entered = [this] { sched.swap_done(); };   // a resume's quantum starts after the swap
         swap_hk.valid = [this](int s) { return ring_valid(s); };
         swap_hk.restore_blob = [this](int i, const char * b, int pos, qz_pcache::slot & sn) {
             memcpy(sn.host[i][0], b, hist_bytes());

@@ -62,12 +62,13 @@ inline void qz_seq_begin(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swap_h
 
 // The owner of this request's snapshots (0c: the server's session id, else the prompt
 // through the end of the second message), then the deepest stored history back if it
-// beats the resident snapshots.
+// beats the resident snapshots. hk.entered last: the swap is over.
 inline void qz_seq_enter(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swap_hooks & hk,
                          const std::vector<uint64_t> & k, int P, const std::string & owner_req) {
     pc.owner = owner_req.empty() ? qz_pcache::owner_of(k, hk.boundary)
                                  : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
     qz_seq_swap_in(seq, pc, hk, k, P);
+    if (hk.entered) hk.entered();
 }
 
 // The yield's bookkeeping around the arch's commit_tail (its pending rows' flush and
