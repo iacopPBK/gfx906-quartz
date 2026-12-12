@@ -307,11 +307,10 @@ public:
         held.vpg = vpg;           // the references move: no ref++ here
         size_t need = 0;
         for (int c = 0; c < ncard; c++) need += block_bytes(c, held);
-        evict_for(need, nullptr);
-        if (live + need > budget) {
+        if (!room_for(need)) {
             qz_stamp(stderr);
-            fprintf(stderr, "kv: park skipped: %zu MB over the %zu GB host pool\n",
-                    (live + need - budget) >> 20, budget >> 30);
+            fprintf(stderr, "kv: park skipped: %zu MB held + %zu MB over the %zu GB host pool\n",
+                    live >> 20, need >> 20, budget >> 30);
             held = entry{};
             return false;
         }
@@ -572,11 +571,10 @@ private:
         }
         size_t need = 0;
         for (int c = 0; c < ncard; c++) need += block_bytes(c, held);
-        evict_for(need, nullptr);
-        if (live + need > budget) {
+        if (!room_for(need)) {
             qz_stamp(stderr);
-            fprintf(stderr, "kv: save skipped: %zu MB over the %zu GB host pool\n",
-                    (live + need - budget) >> 20, budget >> 30);
+            fprintf(stderr, "kv: save skipped: %zu MB held + %zu MB over the %zu GB host pool\n",
+                    live >> 20, need >> 20, budget >> 30);
             return false;
         }
         for (int c = 0; c < ncard; c++) {
@@ -594,20 +592,47 @@ private:
     // of its own: a batch park (no pcache snapshots), or a resume's save whose pcache no
     // longer holds the prompt's end. The old keys are a prefix of the new ones, and the
     // new entry maps the rows below those points (VRAM form, or a host block from pg0).
+    // The second point is the deepest of the old entry's own end (its claim blob: the
+    // previous turn's end, under this turn's prompt) and its pos2: a next turn whose
+    // prompt leaves this entry's history inside the generated rows (a client that edits
+    // or re-tokenizes the answer) restores there instead of prefilling from row 0.
     void inherit(entry & e, const entry & o) {
         const auto ok = [&](int p) { return p >= 0 && p < e.claim && p >= e.pg0 * 64; };
-        const bool two = e.pos2 < 0 && ok(o.pos2);
-        const int p2 = two ? o.pos2 : e.pos2;
+        const bool own = ok(o.claim) && o.claim > o.pos2;   // the old end, deeper than its pos2
+        const int o2 = own ? o.claim : o.pos2;
+        const bool two = e.pos2 < 0 && ok(o2);
+        const int p2 = two ? o2 : e.pos2;
         const bool three = e.pos3 < 0 && ok(o.pos3) && (p2 < 0 || o.pos3 < p2);
         if (!two && !three) return;
         for (int c = 0; c < ncard; c++)
             if (!e.blk[c] || !o.blk[c]) return;
         for (int c = 0; c < ncard; c++) {
-            if (two) memcpy(entry_blob2(e, c), entry_blob2(o, c), h.blob_bytes(c));
+            if (two) memcpy(entry_blob2(e, c), own ? entry_blob(o, c) : entry_blob2(o, c), h.blob_bytes(c));
             if (three) memcpy(entry_blob3(e, c), entry_blob3(o, c), h.blob_bytes(c));
         }
-        if (two) e.pos2 = o.pos2;
+        if (two) e.pos2 = o2;
         if (three) e.pos3 = o.pos3;
+    }
+    // insert's rule: e replaces o when e's keys run through o's whole history (and o is
+    // not another request's resume point)
+    static bool replaces(const entry & e, const entry & o) {
+        const bool resumes = o.pf || o.hint == HINT_CONT;
+        return lcp(o.keys, e.keys) == (int) o.keys.size() && (!resumes || o.req == e.req);
+    }
+    // room for the held entry: the entries it will replace are freed by its insert, so
+    // their bytes count as free and they are not eviction victims (an evicted previous
+    // turn takes its restore points along, which inherit would keep)
+    bool room_for(size_t need) {
+        size_t freed = 0;
+        const entry * keep = nullptr;
+        for (const auto & o : entries)
+            if (replaces(held, o)) {
+                for (int c = 0; c < ncard; c++) if (o.blk[c]) freed += block_bytes(c, o);
+                if (!keep || o.claim > keep->claim) keep = &o;
+            }
+        need = need > freed ? need - freed : 0;
+        evict_for(need, keep);
+        return live + need <= budget;
     }
     void insert(entry & e, std::chrono::steady_clock::time_point t0, int d0) {
         const double mb = entry_mb(e);
@@ -619,8 +644,7 @@ private:
         // greedy) must not take the rows the yielded request resumes from.
         for (auto it = entries.begin(); it != entries.end();) {
             auto nx = std::next(it);
-            const bool resumes = it->pf || it->hint == HINT_CONT;
-            if (lcp(it->keys, e.keys) == (int) it->keys.size() && (!resumes || it->req == e.req)) {
+            if (replaces(e, *it)) {
                 inherit(e, *it);
                 evict(*it);
             }
