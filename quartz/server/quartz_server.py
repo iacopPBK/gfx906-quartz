@@ -250,6 +250,18 @@ class ClientWatch:
             self.stop.wait(WATCH_POLL)           # the poll interval, cut short when generate returns
 
 
+def _lcp_bytes(a, b):
+    """The common prefix length of two byte strings (slice compares, a binary search)."""
+    lo, hi = 0, min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 class Engine:
     """A libquartz model and its tokenizer. generate() streams decoded text pieces."""
 
@@ -279,6 +291,7 @@ class Engine:
         L.qz_image_last_ms.argtypes = [ctypes.c_void_p]
         self.L = L
         self.vision = False
+        self.reuse, self.reuse_lock = [], threading.Lock()
         self.tok = L.qz_tok_open(model.encode())
         if not self.tok:
             raise RuntimeError("tokenizer load failed")
@@ -401,6 +414,55 @@ class Engine:
             n = self.L.qz_tok_encode(self.tok, text.encode("utf-8"), 0, 1 if special else 0, buf, cap)
         return list(buf[:n])
 
+    # Prompt token reuse (QZ_PROMPT_REUSE, on): a chat turn's history holds the previous
+    # turns' answers, which the model generated token by token. Sampling now and then picks
+    # another split of the same text than the tokenizer's (`od`+`emode` for `odem`+`ode`),
+    # and a re-tokenized history then leaves the stored sequence there: its recurrent state
+    # restores only at the stored rows' end, so the whole prompt is prefilled again. The
+    # recent turns' (text, tokens) are kept, and a prompt whose text starts with one of
+    # them takes its tokens up to the last control token both agree on.
+    REUSE_N = 64
+
+    def tokenize_chat_reuse(self, text):
+        """tokenize_chat, with the longest recent turn whose text this one extends kept as
+        its tokens (cut at a control token, where tokenize_chat splits anyway)."""
+        if not REUSE_ON:
+            return self.tokenize_chat(text)
+        tb = text.encode("utf-8")
+        best = None
+        with self.reuse_lock:
+            for e in self.reuse:
+                kb, cuts = e[0], e[2]
+                if len(tb) <= cuts[0][0] or tb[:256] != kb[:256]:
+                    continue
+                c = _lcp_bytes(tb, kb)
+                if c <= cuts[0][0] or (best is not None and c <= best[0]):
+                    continue
+                best = (c, e)
+        if best is None:
+            return self.tokenize_chat(text)
+        c, (kb, ids, cuts) = best
+        # the cut: a stored token boundary in the answer that starts a control token here
+        starts = {len(text[:m.start()].encode("utf-8")) for m in self.chat_special_re.finditer(text)}
+        for b, k in reversed(cuts):
+            if b <= c and b in starts:
+                return ids[:k] + self.tokenize_chat(tb[b:].decode("utf-8"))
+        return self.tokenize_chat(text)
+
+    def reuse_put(self, text, prompt, gen):
+        """Remember a finished chat turn: its rendered prompt text and tokens plus the
+        generated tokens, with the byte offset of every generated token boundary."""
+        if not REUSE_ON or not gen:
+            return
+        kb = bytearray(text.encode("utf-8"))
+        cuts = [(len(kb), len(prompt))]
+        for i, t in enumerate(gen):
+            kb += self.piece(t, True)
+            cuts.append((len(kb), len(prompt) + i + 1))
+        with self.reuse_lock:
+            self.reuse.insert(0, (bytes(kb), list(prompt) + list(gen), cuts))
+            del self.reuse[self.REUSE_N:]
+
     def tokenize_chat(self, text):
         """Tokenize a rendered prompt: control tokens only where the template wrote them."""
         out = []
@@ -431,11 +493,12 @@ class Engine:
         return b"".join(self.piece(t, special) for t in ids).decode("utf-8", "replace")
 
     def generate(self, prompt, max_new, on_text, stop_strings=(), want_ids=False, ignore_eos=False, sampling=None,
-                 images=(), special=False, watch=None, session=None):
+                 images=(), special=False, watch=None, session=None, record=None):
         """Blocking: the request joins the engine's queue and this waits for it. on_text(str)
         gets text deltas and stops on False; special keeps control tokens as text. Returns
         (text, ids, stats, finish_reason). session is the request's x-session-id, if any: it
         tags the prefix cache's snapshots so concurrent sessions do not evict each other.
+        record: the chat prompt's rendered text, kept with its tokens for reuse_put.
         watch, when given, is bound to this request's id: it aborts only that one."""
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         hold = max((len(s) for s in stop_strings), default=1) - 1
@@ -463,7 +526,7 @@ class Engine:
             live_note(live_key, n)
             for i in range(n):
                 t = toks[i]
-                if want_ids:
+                if want_ids or record is not None:
                     state["ids"].append(t)
                 state["text"] += dec.decode(self.piece(t, special))
                 if stop_strings:
@@ -507,6 +570,8 @@ class Engine:
                 rc, st.stop = -1, -1
         state["text"] += dec.decode(b"", final=True)
         flush(True)
+        if record is not None and rc == 0 and not images:
+            self.reuse_put(record, prompt, state["ids"])
         if rc != 0:
             finish = "error"
         elif state["stopped"]:
@@ -521,6 +586,8 @@ class Engine:
 # QZ_TRACE=<dir>: one JSON file per request, with flags for answers that look cut
 # short. Read them with quartz/server/quartz_trace.py.
 TRACE = env_str("QZ_TRACE")
+# QZ_PROMPT_REUSE=0: chat prompts always re-tokenized whole (Engine.tokenize_chat_reuse)
+REUSE_ON = env_int("QZ_PROMPT_REUSE", 1) != 0
 ENGINE_STOP = {0: "max_new/arena", 1: "eog", 2: "abort", 3: "client gone", -1: "error"}
 ENGINE_ERROR = {"error": {"message": "the engine failed during generation (see the server log)",
                           "type": "server_error", "code": 500}}
@@ -1598,6 +1665,7 @@ class Handler(BaseHTTPRequestHandler):
             think_open = False
             text = None
             blobs = []
+            self.reuse_text = None
             if chat:
                 blobs = extract_images(req.get("messages"))
                 if blobs and not self.eng.vision:
@@ -1612,7 +1680,11 @@ class Handler(BaseHTTPRequestHandler):
                 if no_think:
                     text = self.eng.dialect.answer_open(text)
                 think_open = self.eng.dialect.think_open(text)
-                prompt = self.eng.tokenize_chat(text)
+                if blobs:
+                    prompt = self.eng.tokenize_chat(text)
+                else:
+                    prompt = self.eng.tokenize_chat_reuse(text)
+                    self.reuse_text = text
                 text = unescape_specials(text, tags)
             else:
                 p = req.get("prompt", "")
@@ -1676,7 +1748,7 @@ class Handler(BaseHTTPRequestHandler):
         with gen_slot():
             text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
                                                   sampling, imgs, chat and self.eng.dialect.output_specials(think_open, req.get("tools")), watch=watch,
-                                                  session=self.headers.get("x-session-id"))
+                                                  session=self.headers.get("x-session-id"), record=self.reuse_text)
         gone = watch.gone or st.stop == 2
         usage = self._usage(prompt, st)
         complete = finish == "stop"              # the model ended on its own, not cut at max_new
@@ -1826,7 +1898,7 @@ class Handler(BaseHTTPRequestHandler):
         with gen_slot():
             text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
                                                   chat and self.eng.dialect.output_specials(think_open, tools), watch=watch,
-                                                  session=self.headers.get("x-session-id"))
+                                                  session=self.headers.get("x-session-id"), record=self.reuse_text)
         gone = gone or watch.gone or st.stop == 2
         complete = finish == "stop"              # the model ended on its own, not cut at max_new
         if chat:
