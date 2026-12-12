@@ -469,142 +469,7 @@ __global__ void __launch_bounds__(256) k4_sg_dot(const float * __restrict__ mix,
     if (lane == 0) sg[row] = qr_sigm(s);
 }
 
-// ---- Qwen4 dense prefill GEMM: pf_gemm<0, NN> with LDS-transposed coalesced float4 / bf16 epilogue ----
-template <int NN = 2>
-__global__ void __launch_bounds__(256, 2) p4_gemm(
-        const int8_t * __restrict__ Ag, const float * __restrict__ sag, int Mp,
-        const char * __restrict__ W, const __half * __restrict__ sw, int ldw, int K,
-        float * __restrict__ C, int ldc, int N, int obf16, unsigned short * __restrict__ C2 = nullptr) {
-    __shared__ pf_u32x4 sWlo[64][4], sWhi[64][4];
-    __shared__ unsigned short sWd[4][64];
-    __shared__ union {
-        struct { pf_xrow x[128]; float xd[128][5]; } g;
-        float e[64][68];   // 64 tokens x 64 cols (+4 pad) = 17.4 KB (fits inside sX[128] = 18.4 KB)
-    } su;
-    const int t = threadIdx.x, tx = t & 63, ty = t >> 6;
-    int bx, by;
-    {
-        const int gx = gridDim.x, lin = blockIdx.y * gx + blockIdx.x, per = PF_GG * gx, fy = lin / per * PF_GG;
-        const int gs = min((int) gridDim.y - fy, PF_GG), r = lin - (fy / PF_GG) * per;
-        bx = r / gs; by = fy + r % gs;
-    }
-    const int row0 = bx * 64, tok0 = by * 128, nkb = K / 32;
-    float acc[16][2] = {};
-    pf_u32x4 pwlo, pwhi, pxlo[2], pxhi[2];
-    unsigned short pwd;
-    float pxd[2];
-    const unsigned wrow = (unsigned) min(row0 + t / 4, N - 1);
-    const unsigned w_off = wrow * (unsigned) ldw + (t % 4) * 32u;
-    const unsigned wd_off = wrow * (unsigned) nkb + t % 4;
-    unsigned x_off[2], xd_off[2];
-    #pragma unroll
-    for (int i = 0; i < 2; i++) {
-        const int e = t + 256 * i;
-        x_off[i] = (unsigned) (tok0 + e / 4) * 128u + (e % 4) * 32u;
-        xd_off[i] = (unsigned) (tok0 + e / 4) * 4u + e % 4;
-    }
-    auto prefetch = [&](int sb0) {
-        const pf_u32x4 * ws = (const pf_u32x4 *) (W + w_off + (unsigned) sb0 * 32u);
-        pwlo = ws[0]; pwhi = ws[1];
-        pwd = ((const unsigned short *) sw)[wd_off + (unsigned) sb0];
-        const unsigned grp = (unsigned) (sb0 / 4) * (unsigned) Mp;
-        #pragma unroll
-        for (int i = 0; i < NN; i++) {
-            const pf_u32x4 * xs = (const pf_u32x4 *) (Ag + grp * 128u + x_off[i]);
-            pxlo[i] = xs[0]; pxhi[i] = xs[1];
-            pxd[i] = sag[grp * 4u + xd_off[i]];
-        }
-    };
-    auto store = [&]() {
-        sWlo[t / 4][t % 4] = pwlo; sWhi[t / 4][t % 4] = pwhi; sWd[t % 4][t / 4] = pwd;
-        #pragma unroll
-        for (int i = 0; i < NN; i++) {
-            const int e = t + 256 * i;
-            su.g.x[e / 4].q[e % 4][0] = pxlo[i]; su.g.x[e / 4].q[e % 4][1] = pxhi[i]; su.g.xd[e / 4][e % 4] = pxd[i];
-        }
-    };
-    prefetch(0);
-    for (int sb0 = 0; sb0 < nkb; sb0 += 4) {
-        store();
-        __syncthreads();
-        if (sb0 + 4 < nkb) prefetch(sb0 + 4);
-        #pragma unroll 1
-        for (int kk = 0; kk < 4; kk++) {
-            int xq[2][8];
-            float dx[2];
-            #pragma unroll
-            for (int n = 0; n < NN; n++) {
-                const pf_u32x4 q0 = su.g.x[tx + 64 * n].q[kk][0], q1 = su.g.x[tx + 64 * n].q[kk][1];
-                xq[n][0] = q0.x; xq[n][1] = q0.y; xq[n][2] = q0.z; xq[n][3] = q0.w;
-                xq[n][4] = q1.x; xq[n][5] = q1.y; xq[n][6] = q1.z; xq[n][7] = q1.w;
-                dx[n] = su.g.xd[tx + 64 * n][kk];
-            }
-            const int rb = ty * 16;
-            pf_u32x4 wlo = sWlo[rb][kk], whi = sWhi[rb][kk];
-            #pragma unroll
-            for (int g = 0; g < 16; g += 8) {
-                const pf_u32x4 dh4 = *(const pf_u32x4 *) &sWd[kk][rb + g];
-                #pragma unroll
-                for (int rr = 0; rr < 8; rr++) {
-                    const int r = g + rr;
-                    const pf_u32x4 lo = wlo, hi = whi;
-                    if (r + 1 < 16) { wlo = sWlo[rb + r + 1][kk]; whi = sWhi[rb + r + 1][kk]; }
-                    const unsigned dw32 = rr < 2 ? dh4.x : rr < 4 ? dh4.y : rr < 6 ? dh4.z : dh4.w;
-                    const float d = __half2float(__ushort_as_half((unsigned short) ((rr & 1) ? dw32 >> 16 : dw32 & 0xffffu)));
-                    #pragma unroll
-                    for (int n = 0; n < NN; n++) {
-                        int isum = 0;
-                        isum = __builtin_amdgcn_sdot4(xq[n][0], (int) lo.x, isum, false);
-                        isum = __builtin_amdgcn_sdot4(xq[n][1], (int) lo.y, isum, false);
-                        isum = __builtin_amdgcn_sdot4(xq[n][2], (int) lo.z, isum, false);
-                        isum = __builtin_amdgcn_sdot4(xq[n][3], (int) lo.w, isum, false);
-                        isum = __builtin_amdgcn_sdot4(xq[n][4], (int) hi.x, isum, false);
-                        isum = __builtin_amdgcn_sdot4(xq[n][5], (int) hi.y, isum, false);
-                        isum = __builtin_amdgcn_sdot4(xq[n][6], (int) hi.z, isum, false);
-                        isum = __builtin_amdgcn_sdot4(xq[n][7], (int) hi.w, isum, false);
-                        acc[r][n] = __builtin_fmaf((float) isum, dx[n] * d, acc[r][n]);
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
-    // Coalesced epilogue via LDS transpose (64 tokens per pass x 64 cols)
-    #pragma unroll
-    for (int n = 0; n < NN; n++) {
-        #pragma unroll
-        for (int g = 0; g < 16; g++) su.e[tx][ty * 16 + g] = acc[g][n];
-        __syncthreads();
-        if (obf16) {
-            for (int i = t; i < 64 * 8; i += 256) {
-                const int tk = i >> 3, c8 = (i & 7) << 3;
-                if (row0 + c8 < N) {
-                    const float4 a = *(const float4 *) &su.e[tk][c8];
-                    const float4 b = *(const float4 *) &su.e[tk][c8 + 4];
-                    auto pack2 = [](float x, float y) {
-                        const unsigned u0 = __float_as_uint(x), u1 = __float_as_uint(y);
-                        return ((u0 + 0x7fffu + ((u0 >> 16) & 1u)) >> 16) | (((u1 + 0x7fffu + ((u1 >> 16) & 1u)) >> 16) << 16);
-                    };
-                    const pf_u32x4 v = { pack2(a.x, a.y), pack2(a.z, a.w), pack2(b.x, b.y), pack2(b.z, b.w) };
-                    const size_t off = (size_t) (tok0 + 64 * n + tk) * ldc + row0 + c8;
-                    *(pf_u32x4 *) ((unsigned short *) C + off) = v;
-                    if (C2) *(pf_u32x4 *) (C2 + off) = v;
-                }
-            }
-        } else {
-            for (int i = t; i < 64 * 16; i += 256) {
-                const int tk = i >> 4, c4 = (i & 15) << 2;
-                if (row0 + c4 + 4 <= N) {
-                    *(float4 *) (C + (size_t) (tok0 + 64 * n + tk) * ldc + row0 + c4) = *(const float4 *) &su.e[tk][c4];
-                } else if (row0 + c4 < N) {
-                    for (int k = 0; k < 4 && row0 + c4 + k < N; k++)
-                        C[(size_t) (tok0 + 64 * n + tk) * ldc + row0 + c4 + k] = su.e[tk][c4 + k];
-                }
-            }
-        }
-        __syncthreads();
-    }
-}
+#include "qwen4_gemm.h"
 
 // R += 2 sigmoid(inject) * (the cards' bf16 partials in card order); blk keeps the sum (dumps)
 __device__ __forceinline__ float p4_bf16_ld(const unsigned short * p, size_t i) {
@@ -2210,26 +2075,15 @@ struct q4p_engine : q4c_engine {
 
     // C[m][N] = A . W over the plane (p4_gemm with coalesced epilogue), on stream st (defaults to P[c].st)
     void gemm(int c, const p4_plane & A, const qw & W, float * C, int ldc, int N, int m, int Mp, hipStream_t st = nullptr) {
-        const int nt = Mp / PF_MT;
-        hipStream_t s = st ? st : P[c].st;
-        if (nt == 1 && m <= 64)
-            p4_gemm<1><<<dim3((N + 63) / 64, nt), 256, 0, s>>>((const int8_t *) A.q, (const float *) A.s, Mp,
-                                                               (const char *) W.v, W.s, (int) W.ldv, W.K, C, ldc, N, 0, nullptr);
-        else
-            p4_gemm<2><<<dim3((N + 63) / 64, nt), 256, 0, s>>>((const int8_t *) A.q, (const float *) A.s, Mp,
-                                                               (const char *) W.v, W.s, (int) W.ldv, W.K, C, ldc, N, 0, nullptr);
+        p4_gemm_launch{m, st ? st : P[c].st, (const int8_t *) A.q, (const float *) A.s, Mp,
+                       (const char *) W.v, W.s, (int) W.ldv, W.K, C, ldc, N, 0, nullptr}.dispatch();
     }
     // Row-parallel GEMM writing coalesced bf16 partials to PART[xbuf] (and peer's PEER[xbuf] under P2P)
     void gemm_part(int c, const p4_plane & A, const qw & W, int m, int Mp) {
-        const int nt = Mp / PF_MT;
         const int xb = xbuf[q4_stage(c)];
         unsigned short * c2 = (qz_link == QZ_LINK_P2P) ? P[q4_peer(c)].PEER[xb] : nullptr;
-        if (nt == 1 && m <= 64)
-            p4_gemm<1><<<dim3((D + 63) / 64, nt), 256, 0, P[c].st>>>((const int8_t *) A.q, (const float *) A.s, Mp,
-                                                                     (const char *) W.v, W.s, (int) W.ldv, W.K, (float *) P[c].PART[xb], D, D, 1, c2);
-        else
-            p4_gemm<2><<<dim3((D + 63) / 64, nt), 256, 0, P[c].st>>>((const int8_t *) A.q, (const float *) A.s, Mp,
-                                                                     (const char *) W.v, W.s, (int) W.ldv, W.K, (float *) P[c].PART[xb], D, D, 1, c2);
+        p4_gemm_launch{m, P[c].st, (const int8_t *) A.q, (const float *) A.s, Mp,
+                       (const char *) W.v, W.s, (int) W.ldv, W.K, (float *) P[c].PART[xb], D, D, 1, c2}.dispatch();
     }
     // the shared expert's gate | up, the epilogue's quantized silu(g) * u into Q
     void gemm_swi(int c, const p4_plane & A, const qw & G, const qw & U, p4_plane & Q, int m, int Mp, hipStream_t st = nullptr) {
