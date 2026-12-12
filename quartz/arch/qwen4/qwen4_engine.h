@@ -22,6 +22,7 @@ struct q4c_card {
     float * slot_ple_pending[Q4_BMAX] = {};
     int * slot_ptab_d[Q4_BMAX] = {};
     std::vector<int> slot_ptab_h[Q4_BMAX];
+    q4c_args * slot_draft[Q4_BMAX] = {};
     float * slot_mtp_h[Q4_BMAX] = {};
     float * slot_R_hist[Q4_BMAX] = {};
     // the slot's image positions (an image request's rope3, copied at take): grown on
@@ -31,6 +32,10 @@ struct q4c_card {
     q4c_batch * batch_d = nullptr;
     hparams * hp_d = nullptr;
     int * out_drafts = nullptr;
+    // the batch's MTP proposals in one vocabulary pass (q4_mtp_head): the streams' head
+    // inputs [Q4_BMAX][D], their logits [Q4_BMAX][nvl], the picks' keys [Q4_BMAX]
+    float * mh_x = nullptr, * mh_lg = nullptr;
+    unsigned long long * mh_key = nullptr;
     qz_barrier_state * bst = nullptr;
     q4_v8_ws * v8_ws = nullptr;
     q4_v8_meta * v8_meta_h = nullptr;
@@ -53,6 +58,7 @@ struct q4c_card {
 
 struct q4c_engine : qr_engine {
     q4c_card Y[QZ_NC];
+    bool batch_mtp = false;
     bool use_verify = false;
     bool use_batch = false;
     int batch_bound_S = 0;
@@ -338,6 +344,12 @@ struct q4c_engine : qr_engine {
                         QR_CHECK(hipMemcpy(Q.slot_ptab_d[sl], Q.slot_ptab_h[sl].data(),
                                            (size_t) n_logical * sizeof(int), hipMemcpyHostToDevice));
                         if (use_mtp && q4_owns_head(c)) {
+                            if (batch_mtp) Q.slot_draft[sl] = alloc<q4c_args>(Q4_MTP_TMAX, false);
+                            if (batch_mtp && sl == 0) {
+                                Q.mh_x = alloc<float>((size_t) Q4_BMAX * D, false);
+                                Q.mh_lg = alloc<float>((size_t) Q4_BMAX * nvl, false);
+                                Q.mh_key = alloc<unsigned long long>(Q4_BMAX, false);
+                            }
                             Q.slot_mtp_h[sl] = alloc<float>(HCD, false);
                             Q.slot_R_hist[sl] = alloc<float>((size_t) Q4_BRHIST * HCD, false);
                         }
@@ -676,6 +688,18 @@ struct q4c_engine : qr_engine {
                     Y[c].slot_rope3_cap[sl] = need;
                 }
                 QR_CHECK(hipMemcpy(Y[c].slot_rope3[sl], Y[c].h.rope3, need * sizeof(int), hipMemcpyDeviceToDevice));
+            }
+            if (Y[c].slot_draft[sl]) {
+                auto & Q = Y[c];
+                // The rows reuse solo scratch. Only row zero supplies attention metadata.
+                q4c_args a = Q.draft_h[0];
+                a.logits = Q.rows[sl].logits;   // sampled proposals survive until the shared top-k read
+                a.ptab = Q.slot_ptab_d[sl];
+                a.rope_shift = slot_rope_shift[sl];
+                a.rope3 = n3 ? Q.slot_rope3[sl] : nullptr;
+                a.rope3_n = n3;
+                QR_CHECK(hipMemcpy(Q.slot_draft[sl], &a, sizeof(a), hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(Q.slot_draft[sl] + 1, Q.draft_h + 1, (Q4_MTP_TMAX - 1) * sizeof(a), hipMemcpyHostToDevice));
             }
         }
         batch_bound_S = 0;   // the rows rebind to the slot's rope

@@ -266,7 +266,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     // the streams, shared by acceptance); a round without runs the batch megakernel, whose
     // taps fill the rings too
     static const bool wide_df = qz_env_int("QZ_Q4_WIDE_DF", 1) != 0;
-    const bool df_batch = wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
+    const bool mtp_batch = engine.batch_mtp;
+    const bool df_batch = !mtp_batch && wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
     double df_prop_ms = 0, df_fill_ms = 0;
     long df_fill_direct = 0, df_fill_capture = 0, df_fill_replay = 0;
     long df_props = 0, df_acc = 0, df_calls = 0, df_chk = 0, df_bad = 0, wide_rounds = 0;
@@ -285,6 +286,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     double pick_read_ms = 0, pick_host_ms = 0;   // sampled wide rounds: candidates, host sampling
     long pick_n = 0, pick_chk = 0, pick_bad = 0;
     long smp_try[8] = {}, smp_acc[8] = {};   // sampled drafts: tried / accepted by index
+    long mh_chk = 0, mh_bad = 0;             // QZ_Q4_MTP_HEAD=2: picks checked / differing
 
     ops.round = [&](std::vector<q4_bstream *> & L) {
         const auto rt0 = std::chrono::steady_clock::now();
@@ -315,12 +317,12 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         for (int j = 0; j < S; ++j) {
             q4_bstream & b = *L[j];
             nrow[j] = 1;
-            int T = df_batch ? Q4_TMAX : 1;
+            int T = df_batch ? Q4_TMAX : (mtp_batch ? 2 : 1);
             if (T >= 2) {
                 const int rem = b.r->max_new - (int) b.gen.size();
                 T = std::min({T, rem, engine.capacity - 1 - b.pos});
                 const q4_bslot & m = bs[b.set];
-                if (m.dfe != b.pos || m.dfe - m.dfb < 16) T = 1;   // its ring does not hold the rows before it
+                if (df_batch && (m.dfe != b.pos || m.dfe - m.dfb < 16)) T = 1;   // its ring does not hold the rows before it
             }
             cap[j] = std::max(1, T);
             rate[j] = (b.dacc_s + 0.6f * 2.f) / (b.dacc_t + 2.f);   // a prior of 0.6 over two drafts
@@ -330,7 +332,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         // groups, removed) cost ~40% more than 16 for ~25% more tokens at 8 streams.
         int left = QW_G - S;
         for (int j = 0; j < S && left > 0; ++j)   // every drafting stream its first draft first
-            if (cap[j] >= 2 && gain[j] >= df_min) { nrow[j] = 2; gain[j] *= rate[j]; --left; }
+            if (cap[j] >= 2 && (mtp_batch || gain[j] >= df_min)) { nrow[j] = 2; gain[j] *= rate[j]; --left; }
         for (; left > 0; --left) {
             int bj = -1;
             for (int j = 0; j < S; ++j)
@@ -341,7 +343,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         }
         // with a sampled stream (its drafts accepted less often): the drafts only when the
         // time model gives more tokens a ms with them
-        if (any_smp) {
+        if (df_batch && any_smp) {
             int Rw = 0, nd = 0;
             double e = 0;
             for (int j = 0; j < S; ++j) {
@@ -365,11 +367,149 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             vtoks[R] = b.anchor;
             R += nrow[j];
         }
-        // the drafting streams' proposals, one batched drafter pass (QZ_DF_BCHK=1: each also
-        // solo, compared). A sampled stream's draws its uniforms from its RNG, as solo
+        // DFlash2 keeps a proposal distribution per drafting stream for rejection sampling.
         df_draft_dist dists[Q4_BMAX];
         int zof[Q4_BMAX];
-        {
+        if (mtp_batch && R > S) {
+            // Batch MTP (QZ_Q4_WIDE_MTP): one proposal per drafting stream. Each stream's MTP
+            // block runs on the head pair in stream order (the launches share the solo
+            // scratch), catching up its accepted rows first; the round's results are read once.
+            // The DFlash2 counters (df_props, df_calls, df_prop_ms, df_acc) count MTP's here.
+            const auto start = std::chrono::steady_clock::now();
+            // QZ_Q4_MTP_HEAD (on; 0 turns it off): with 2 or more drafting streams each
+            // stream's MTP block stops before the head and one vocabulary pass on each head
+            // card picks them all (q4_mtp_head, q4_mtp_pick). QZ_Q4_MTP_HEAD=2 checks every
+            // pick against the stream's own full launch
+            static const int mh_mode = qz_env_int("QZ_Q4_MTP_HEAD", 1);
+            int mh_t[Q4_BMAX], mh_n = 0;
+            for (int j = 0; j < S; ++j) mh_t[j] = nrow[j] >= 2 ? mh_n++ : -1;
+            const bool mh = mh_mode && mh_n >= 2 && engine.Y[Q4_HEAD0].mh_x;
+            if (mh)
+                for (int lc = 0; lc < 2; ++lc) {
+                    engine.on(Q4_HEAD0 + lc);
+                    QR_CHECK(hipMemsetAsync(engine.Y[Q4_HEAD0 + lc].mh_key, 0, Q4_BMAX * sizeof(unsigned long long), 0));
+                }
+            for (int j = 0; j < S; ++j) {
+                if (nrow[j] == 1) continue;
+                auto & b = *L[j];
+                if (b.hist_toks.size() > 2) flush_slot_mtp(b);
+                for (int c = 0; c < 2; ++c) {
+                    engine.on(c);
+                    auto & Q = engine.Y[c];
+                    q4c_mtp_cu cu{};
+                    const int nc = (int) b.hist_toks.size();
+                    for (int i = 0; i < nc; ++i) {
+                        cu.tok[i] = b.hist_toks[i];
+                        cu.pos[i] = b.hist_p0 + i;
+                        cu.hid[i] = Q.slot_R_hist[b.set] + (size_t) i * HCD;
+                    }
+                    const auto launch = [&](int * out, float * hx) {
+                        QR_CHECK(hipMemsetAsync(Q.bst, 0, sizeof(qz_barrier_state), 0));
+                        if (nc == 2)
+                            hipLaunchKernelGGL((q4_mtp_cycle<3>), dim3(Q.ncu), dim3(CY_T), 0, 0,
+                                               Q.bst, Q.slot_draft[b.set], nc, cu, b.anchor, b.pos,
+                                               Q.slot_mtp_h[b.set], 1, out, (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1, hx);
+                        else
+                            hipLaunchKernelGGL((q4_mtp_cycle<2>), dim3(Q.ncu), dim3(CY_T), 0, 0,
+                                               Q.bst, Q.slot_draft[b.set], nc, cu, b.anchor, b.pos,
+                                               Q.slot_mtp_h[b.set], 1, out, (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1, hx);
+                        QR_CHECK(hipGetLastError());
+                    };
+                    if (!mh) launch(b.smp ? nullptr : Q.out_drafts + j, nullptr);
+                    else {
+                        launch(nullptr, Q.mh_x + (size_t) mh_t[j] * D);
+                        if (mh_mode == 2) launch(Q.out_drafts + j, nullptr);   // the reference pick (its K/V writes the same)
+                    }
+                }
+                b.hist_toks.clear();
+                b.hist_p0 = b.pos + 1;   // anchor KV written, only an accepted draft needs catch-up
+            }
+            unsigned long long mh_keys[2][Q4_BMAX];
+            if (mh) {
+                for (int lc = 0; lc < 2; ++lc) {
+                    const int c = Q4_HEAD0 + lc;
+                    engine.on(c);
+                    auto & Q = engine.Y[c];
+                    q4_mtp_dst dst{};
+                    for (int j = 0; j < S; ++j)
+                        if (mh_t[j] >= 0 && L[j]->smp) dst.p[mh_t[j]] = Q.rows[slots[j]].logits;   // the slot's draft logits (its top-k read)
+                    const int ldl = Q.h.nvl;
+                    switch (mh_n) {
+#define Q4_MH(T) case T: hipLaunchKernelGGL((q4_mtp_head<T>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.slot_draft[slots[0]], Q.mh_x, Q.mh_lg, ldl); break;
+                        Q4_MH(2) Q4_MH(3) Q4_MH(4) Q4_MH(5) Q4_MH(6) Q4_MH(7) Q4_MH(8)
+#undef Q4_MH
+                    }
+                    QR_CHECK(hipGetLastError());
+                    hipLaunchKernelGGL(q4_mtp_pick, dim3(64, mh_n), dim3(256), 0, 0, Q.mh_lg, ldl, Q.h.nvl, dst, Q.mh_key);
+                    QR_CHECK(hipGetLastError());
+                }
+                // read after both cards' launches: a copy to pageable memory waits for its card
+                for (int lc = 0; lc < 2; ++lc) {
+                    engine.on(Q4_HEAD0 + lc);
+                    QR_CHECK(hipMemcpyAsync(mh_keys[lc], engine.Y[Q4_HEAD0 + lc].mh_key, mh_n * sizeof(unsigned long long),
+                                            hipMemcpyDeviceToHost, 0));
+                }
+            }
+            for (int c = 0; c < 2; ++c) {
+                engine.on(c);
+                QR_CHECK(hipStreamSynchronize(0));
+                qz_xerr_check(c, engine.Y[c].h.xerr, poses[0]);
+            }
+            int draft[Q4_BMAX];
+            int k = 0, sr0[Q4_BMAX], sn[Q4_BMAX];
+            qz_sampler * ss[Q4_BMAX];
+            for (int j = 0; j < S; ++j)
+                if (nrow[j] == 2 && L[j]->smp) {
+                    ss[k] = &L[j]->sp;
+                    sr0[k] = slots[j];
+                    sn[k++] = 1;
+                }
+            if (k) read_topk_wide(k, ss, sr0, sn);
+            if (mh) {
+                int ref[Q4_BMAX];
+                if (mh_mode == 2) {
+                    engine.on(Q4_HEAD0);
+                    QR_CHECK(hipMemcpy(ref, engine.Y[Q4_HEAD0].out_drafts, S * sizeof(int), hipMemcpyDeviceToHost));
+                }
+                const int nvl = engine.Y[Q4_HEAD0].h.nvl;
+                for (int j = 0; j < S; ++j) {
+                    if (mh_t[j] < 0) continue;
+                    float v0, v1;
+                    int i0, i1;
+                    q4_mtp_key_dec(mh_keys[0][mh_t[j]], v0, i0);
+                    q4_mtp_key_dec(mh_keys[1][mh_t[j]], v1, i1);
+                    i1 += nvl;
+                    draft[j] = (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;   // the cycle's cross-card pick
+                    if (mh_mode == 2) {
+                        ++mh_chk;
+                        if (ref[j] != draft[j]) {
+                            ++mh_bad;
+                            fprintf(stderr, "qz_sched: MTP head pick differs: stream %d (slot %d, pos %d): %d vs %d\n",
+                                    j, slots[j], poses[j], draft[j], ref[j]);
+                        }
+                    }
+                }
+            } else if (k < R - S) {
+                engine.on(0);
+                QR_CHECK(hipMemcpy(draft, engine.Y[0].out_drafts, S * sizeof(int), hipMemcpyDeviceToHost));
+            }
+            for (int j = 0; j < S; ++j) {
+                if (nrow[j] == 1) continue;
+                if (L[j]->smp) {
+                    // Couple the two picks by position (or the same uniform). Only
+                    // target picks consume RNG, including on mismatch.
+                    auto & sp = L[j]->sp;
+                    sp.key0 = poses[j] + 1;
+                    const auto saved = sp.rng;
+                    draft[j] = sp.sample_row(0);
+                    if (!sp.keyed) sp.rng = saved;
+                }
+                vtoks[r0[j] + 1] = draft[j];
+            }
+            df_props += R - S;
+            ++df_calls;
+            df_prop_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        } else if (df_batch) {
             int nd = 0, dz[Q4_BMAX], anc[Q4_BMAX], dpos[Q4_BMAX];
             const __half * rk[Q4_BMAX][2], * rv[Q4_BMAX][2];
             df_samp_cfg scfg[Q4_BMAX];
@@ -457,6 +597,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         if (engine.use_mtp) {
             for (int j = 0; j < S; ++j) {
                 q4_bstream & b = *L[j];
+                if (mtp_batch && nrow[j] >= 2) continue;
                 if ((int) b.hist_toks.size() + nrow[j] >= Q4_BRHIST) flush_slot_mtp(b);
                 if (b.hist_toks.empty()) b.hist_p0 = b.pos;
                 const int hi = (int) b.hist_toks.size();
@@ -480,7 +621,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         if (df_batch) engine.wide_init();   // its taps buffer (w_taps) for the megakernel rounds too
         bool any_draft = false;
         for (int j = 0; j < S; ++j) any_draft |= nrow[j] >= 2;
-        const bool wide = df_batch ? any_draft : (wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws);
+        const bool wide = (df_batch || mtp_batch) ? any_draft : (wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws);
         if (wide) {
             engine.wide_round(S, slots, nrow, vtoks, poses, prev1, prev2, nrep, best_toks, df_batch, any_smp);
         } else {
@@ -539,7 +680,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             const auto h0 = std::chrono::steady_clock::now();
             for (int j = 0; j < S; ++j) {
                 int m = 0;
-                if (L[j]->smp) {   // rejection sampling against the drafter's distribution (as solo)
+                if (L[j]->smp) {   // coupled target picks, or rejection sampling for unkeyed DFlash2
                     qz_sampler & sp = L[j]->sp;
                     const int n_draft = nrow[j] - 1;
                     int target = 0;
@@ -547,16 +688,16 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                     std::vector<float> p;
                     int ids[QZ_TOPK];
                     double qv[QZ_TOPK];
-                    const df_draft_dist * dist = n_draft > 0 ? &dists[zof[j]] : nullptr;
+                    const df_draft_dist * dist = df_batch && n_draft > 0 ? &dists[zof[j]] : nullptr;
                     sp.key0 = L[j]->pos + 1;
-                    if (sp.keyed)   // each row's keyed pick against its draft
+                    if (sp.keyed || mtp_batch)   // compare coupled picks
                         for (; m < n_draft; ++m) {
                             const int t = sp.sample_row(m);
                             smp_try[std::min(m, 7)]++;
                             if (t != vtoks[r0[j] + 1 + m]) { target = t; break; }
                             smp_acc[std::min(m, 7)]++;
                         }
-                    for (int r = 0; r < n_draft && !sp.keyed; ++r) {
+                    for (int r = 0; r < n_draft && !sp.keyed && df_batch; ++r) {
                         const int np = sp.row_chain(r, p);
                         if (np == 1) p.assign(1, 1.0f);
                         const int nq = dist->n[r];
@@ -724,7 +865,16 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         char b[64];
         snprintf(b, sizeof b, ", %.2f batch_step", pf_n ? pf_step / pf_n : 0.0);
         std::string o(b);
-        if (df_props) {
+        if (mtp_batch && df_props) {
+            char d[160];
+            snprintf(d, sizeof d, ", MTP %ld proposals in %ld rounds (%.2f ms/round, %.2f accepted)",
+                     df_props, df_calls, df_prop_ms / df_calls, (double) df_acc / df_props);
+            o += d;
+            if (mh_chk) {
+                snprintf(d, sizeof d, ", head picks checked %ld, %ld differ", mh_chk, mh_bad);
+                o += d;
+            }
+        } else if (df_props) {
             char d[256];
             snprintf(d, sizeof d, ", drafts %ld in %ld passes (%.2f ms a pass, %.2f accepted), %.2f fill/rnd%s",
                      df_props, df_calls, df_prop_ms / std::max(1L, df_calls), (double) df_acc / df_props, pf_n ? df_fill_ms / pf_n : 0.0,

@@ -4084,6 +4084,66 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     }
 }
 
+// ---- The batch's MTP proposals: one vocabulary pass for T streams ----
+// q4_mtp_cycle (head_out) leaves each stream's head input (the head GR's mixed) in x + t D;
+// here every block quantizes the T rows as q4_mtp_cycle's mix3_1 and runs the lm_head over
+// them (cy_vocab_gemv's arithmetic for every logit), the logits to lg + t ldl. Then
+// q4_mtp_pick: each row's argmax (the lowest index on a tie, as the cycle's) as an ordered
+// 64-bit key (atomicMax; keys zeroed before), the sampled rows' logits copied to dst[t].
+template <int T>
+__global__ void __launch_bounds__(CY_T) q4_mtp_head(const q4c_args * Mp, const float * x, float * lg, int ldl) {
+    __shared__ __attribute__((aligned(16))) int8_t s_aq[T * D];
+    __shared__ float s_as[T * (D / 32)];
+    const int tid = threadIdx.x;
+    const auto & A = Mp[0];
+    #pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        const float4 v = ((const float4 *) (x + (size_t) t * D))[tid];
+        float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0xB1, 0xF, 0xF, true)));
+        am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0x4E, 0xF, 0xF, true)));
+        am = fmaxf(am, __shfl_xor(am, 4, 8));
+        const float d = am / 127.f, id = am > 0.f ? 127.f / am : 0.f;
+        ((unsigned int *) (s_aq + t * D))[tid] = ((unsigned int) qz_q8_code(v.x, id) & 0xffu)
+                                               | (((unsigned int) qz_q8_code(v.y, id) & 0xffu) << 8)
+                                               | (((unsigned int) qz_q8_code(v.z, id) & 0xffu) << 16)
+                                               | (((unsigned int) qz_q8_code(v.w, id) & 0xffu) << 24);
+        if ((tid & 7) == 0) s_as[t * (D / 32) + (tid >> 3)] = qz_q8_scale(d);
+    }
+    __syncthreads();
+    const auto out = [&](int t, int r, float v) { lg[(size_t) t * ldl + r] = v; };
+    if constexpr (T <= 4) cy_vocab_gemv<T>(A.out_w, A.nvl, s_aq, s_as, out);
+    else cy_vocab_gemv_lds<T>(A.out_w, A.nvl, s_aq, s_as, out);
+}
+
+struct q4_mtp_dst { float * p[8]; };
+__global__ void __launch_bounds__(256) q4_mtp_pick(const float * lg, int ldl, int n, q4_mtp_dst dst,
+                                                    unsigned long long * keys) {
+    const int t = blockIdx.y;
+    const float * l = lg + (size_t) t * ldl;
+    float * o = dst.p[t];
+    unsigned long long best = 0;
+    for (int r = blockIdx.x * 256 + threadIdx.x; r < n; r += gridDim.x * 256) {
+        const float v = l[r];
+        if (o) o[r] = v;
+        const unsigned int u = __float_as_uint(v + 0.f);   // -0 as +0: equal values, the index decides
+        const unsigned int k = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+        const unsigned long long key = ((unsigned long long) k << 32) | (0xffffffffu - (unsigned int) r);
+        best = key > best ? key : best;
+    }
+    for (int o2 = 32; o2 > 0; o2 >>= 1) {
+        const unsigned long long ob = __shfl_xor(best, o2, 64);
+        best = ob > best ? ob : best;
+    }
+    if ((threadIdx.x & 63) == 0) atomicMax(keys + t, best);
+}
+static inline void q4_mtp_key_dec(unsigned long long key, float & v, int & r) {
+    const unsigned int k = (unsigned int) (key >> 32);
+    const unsigned int u = (k & 0x80000000u) ? (k & 0x7fffffffu) : ~k;
+    memcpy(&v, &u, sizeof v);
+    r = (int) (0xffffffffu - (unsigned int) key);
+}
+
 // ---- Fused persistent MTP kernel: optional catch-up K/V + draft in ONE launch ----
 // - Loads mtp_eh ([2048, 4096]) ONCE across all 4 HC streams (and both catch-up + draft rows!)
 // - Shares hc_attn (hc_di + hc_up), wk, wv, and index.wk loads between catch-up and draft rows
@@ -4096,7 +4156,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
         int draft_tok, int draft_pos, const float * draft_hidden,
         int n_draft, int * out_drafts,
         q4c_batch * batch_out = nullptr, const hparams * hp_d = nullptr,
-        int prev1 = -1, int prev2 = -1) {
+        int prev1 = -1, int prev2 = -1, float * head_out = nullptr) {
     __shared__ __attribute__((aligned(16))) union {
         struct {
             int8_t e_aq[MT][D];
@@ -4998,6 +5058,13 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
 
     // Head GR + lm_head (draft row only)
     mix12_1(A.head_norm, A.head_down, A.head_up, false);
+    if (head_out) {
+        // the batch's streams share one vocabulary pass (q4_mtp_head): the head's input
+        // goes out, its quantization and the lm_head run there
+        for (int i = cy_gt(); i < D; i += nb * CY_T) head_out[i] = A.mixed[i];
+        if (blockIdx.x == 0 && tid == 0) *(volatile unsigned int *) A.xseq = xs;
+        return;
+    }
     mix3_1(false);
     float bv = -INFINITY; int bi = 0x7fffffff;
     cy_vocab_gemv<1>(A.out_w, A.nvl, s_aq, s_as, [&](int, int r, float v) {

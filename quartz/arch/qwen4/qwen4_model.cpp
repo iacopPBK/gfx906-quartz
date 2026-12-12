@@ -416,6 +416,8 @@ public:
         engine.use_mtp = q40_mtp_enabled();
         engine.use_verify = (draft != nullptr) || (engine.use_mtp && pl_max_t_cfg() > Q4_MTP_TMAX);
         engine.use_batch = qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0;
+        engine.batch_mtp = Q4_PP == 1 && engine.use_batch && engine.use_mtp && qz_env_int("QZ_Q4_WIDE_MTP", 0);
+        if (engine.batch_mtp) engine.use_verify = true;
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
         if (draft) {
             engine.df_cache = std::make_unique<q4_df_cache>();

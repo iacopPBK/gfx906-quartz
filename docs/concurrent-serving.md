@@ -205,7 +205,10 @@ is loaded. The round takes any stream count, one included.
    context, all streams in one drafter pass, and a round with drafts runs as one **wide
    round** (`qwen4_wide.h`, a HIP graph per shape) of up to 16 rows: every stream's anchor,
    a first draft to each drafting stream, then the rest draft by draft to the stream whose
-   next draft is likeliest accepted (`QZ_Q4_DF_MIN`). A round with a sampled stream drafts
+   next draft is likeliest accepted (`QZ_Q4_DF_MIN`). Batch MTP (`QZ_Q4_WIDE_MTP=1`) instead
+   gives each eligible stream one MTP proposal: the streams' MTP blocks run in turn on the
+   head pair, then one vocabulary pass picks all their proposals (`QZ_Q4_MTP_HEAD`). A
+   DFlash2 round with a sampled stream drafts
    only when a time model gives more tokens per ms. A stream whose
    drafter context is short (a fresh joiner) takes one row until it fills.
    - **Accept.** A draft is kept when it equals its row's pick, greedy or keyed sampled
