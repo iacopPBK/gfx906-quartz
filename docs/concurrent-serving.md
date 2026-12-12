@@ -199,16 +199,18 @@ is loaded. The round takes any stream count, one included.
    the batch's rounds) through its second-last prompt row, then moves into a batch slot:
    its GDN and conv state, PLE history and MTP rows are copied into the slot's own, and its
    page table takes a reference on the live table's pages.
-2. **Rounds.** Without the DFlash2 drafter every stream verifies one row a round, all of
+2. **Rounds.** Without batch drafting every stream verifies one row a round, all of
    them in one pass over the weights (the batch megakernel, `q4_verify<S>`).
    With the drafter (`QZ_Q4_WIDE_DF`) each stream drafts from its slot's own drafter
    context, all streams in one drafter pass, and a round with drafts runs as one **wide
-   round** (`qwen4_wide.h`, a HIP graph per shape) of up to 16 rows: every stream's anchor,
-   a first draft to each drafting stream, then the rest draft by draft to the stream whose
-   next draft is likeliest accepted (`QZ_Q4_DF_MIN`). Batch MTP (`QZ_Q4_WIDE_MTP=1`) instead
-   gives each eligible stream one MTP proposal: the streams' MTP blocks run in turn on the
-   head pair, then one vocabulary pass picks all their proposals (`QZ_Q4_MTP_HEAD`). A
-   DFlash2 round with a sampled stream drafts
+   round** (`qwen4_wide.h`, a HIP graph per shape) with a base budget of 16 rows. Each stream gets an anchor,
+   then each drafting stream gets a first draft. Remaining rows go to the likeliest
+   next drafts (`QZ_Q4_DF_MIN`). With eight streams and high acceptance, the verifier
+   can expand to 24 rows (`QZ_Q4_WIDE_R=16` disables expansion). Batch MTP
+   (`QZ_Q4_WIDE_MTP=1`) instead gives each eligible stream one MTP proposal: the
+   streams' MTP blocks run in turn on the head pair, then one vocabulary pass picks all
+   their proposals (`QZ_Q4_MTP_HEAD`). See [configuration](configuration.md).
+   A DFlash2 round with a sampled stream drafts
    only when a time model gives more tokens per ms. A stream whose
    drafter context is short (a fresh joiner) takes one row until it fills.
    - **Accept.** A draft is kept when it equals its row's pick, greedy or keyed sampled

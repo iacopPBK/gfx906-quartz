@@ -229,14 +229,25 @@ static inline void q4w_attn(const q4c_args * Ap, const q4w_meta * wm, const q4w_
 }
 
 // ---- MoE (the graph verifier's kernels at up to QW_G rows a launch) ----
-constexpr int QW_G = 16;   // the most rows a wide round holds (two groups of 8)
+constexpr int QW_G = 24;   // capacity, independent of the scheduling limit
 using q4w_ws = q4_vws<QW_G>;
+
+static inline bool q4w_allow24() {
+    static const bool on = qz_env_int("QZ_Q4_WIDE_R", 24) == QW_G;
+    return on;
+}
+
+// MSCHK=7 exercises every shape independently of the serving limit.
+static inline int q4w_capacity() {
+    static const int rows = q4w_allow24() || qz_env_int("QZ_Q4_MSCHK", 0) == 7 ? QW_G : 16;
+    return rows;
+}
 
 // the MoE of layer il for rows 0 .. nr - 1 (nr <= VT): each row's mixed (the router and the
 // shared expert's gate) and ws->aq / as (its quantized mixed) in, its part out. A row's
 // sums are the graph verifier's for that row, whatever the others in the launch.
 // mark(k): an optional hook between the kernels (k = 0..4: router, top-k, gate/up, quant, down)
-// VT: the rows the kernels hold (8 or 16), at most the workspace's
+// VT: the rows the kernels hold (8, 16 or 24), at most the workspace's
 template <int VT, class WS = q4_vws<VT>>
 static inline void q4w_moe(const q4c_args * Ap, WS * ws, int il, int nr, hipStream_t st,
                            const std::function<void(int)> & mark = nullptr) {
@@ -252,7 +263,7 @@ static inline void q4w_moe(const q4c_args * Ap, WS * ws, int il, int nr, hipStre
         mk(2);
         hipLaunchKernelGGL(k_v8_moe_quant<WS>, dim3(nr), dim3(512), 0, st, Ap, ws);
         mk(3);
-        hipLaunchKernelGGL((k_v8_moe_down_wide<VT, WS>), dim3(60, NG), dim3(576), 0, st, Ap, ws, il, nr);
+        hipLaunchKernelGGL((k_v8_moe_down_wide<VT, WS>), dim3(60, 2), dim3(576), 0, st, Ap, ws, il, nr);
         mk(4);
     } else {
         hipLaunchKernelGGL((k_v8_moe_gsus_router<VT, WS>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, Ap, ws, il, nr);
@@ -268,7 +279,7 @@ static inline void q4w_moe(const q4c_args * Ap, WS * ws, int il, int nr, hipStre
     }
 }
 
-// ---- Wide dense kernels (up to QW_G = 16 rows, runtime nr) ----
+// ---- Wide dense kernels (up to QW_G rows, runtime nr) ----
 
 // Embed + snapshot starting xseq: grid (D/256, nr), block 256
 __global__ void __launch_bounds__(256) k_w_embed(const q4c_args * Ap, q4w_ws * ws, const q4w_meta * wm) {
@@ -1289,10 +1300,13 @@ struct q4w_launch {
     hipStream_t st = 0;
 };
 
-// the kernels run over two row groups of 8 (up to 16 rows)
+// the kernels over row groups of 8 at the round's group count: 2 (up to 16 rows, the
+// kernels as tuned) or 3 (17 .. 24 rows)
+static inline int q4w_ng(int R) { return R > 16 ? 3 : 2; }
 template <int K>
 static inline void q4w_gemv(int R, hipStream_t st, const q4c_args * Ap, const q4w_ws * ws, const char * v, const __half * sc, int n) {
-    hipLaunchKernelGGL((k_w_gemv_2k<K, 2>), dim3(120), dim3(512), 0, st, Ap, ws, v, sc, n, R);
+    if (q4w_ng(R) == 3) hipLaunchKernelGGL((k_w_gemv_2k<K, 3>), dim3(180), dim3(512), 0, st, Ap, ws, v, sc, n, R);
+    else                hipLaunchKernelGGL((k_w_gemv_2k<K, 2>), dim3(120), dim3(512), 0, st, Ap, ws, v, sc, n, R);
 }
 
 static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
@@ -1325,14 +1339,22 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
     const bool pre_q = sub_i > 0 && sub_i != 2 * PLE_LAYER;
     if (!pre_q)
         hipLaunchKernelGGL(k_v8_prequant, dim3(R), dim3(512), 0, st, Ap, nw);
+    const int NG = q4w_ng(R);
     if (di.N > 60 * QW_DI_R) { fprintf(stderr, "q4 wide: hc_di N %d > %d\n", (int) di.N, 60 * QW_DI_R); abort(); }
-    hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
+    if (NG == 3) hipLaunchKernelGGL((k_w_hc_di<3>), dim3(180), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
+    else         hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
     const int tap = (k.taps && !is_head && slot == 0) ? df_tap_index(il) : -1;
-    // quant_hcr + hc_up in one launch (the graph verifier's, 16 rows)
-    hipLaunchKernelGGL((k_v8_hc_upq<16, q4w_ws>), dim3(D / 64), dim3(1024), 0, st, Ap, ws, !is_head ? 1 : 0, nw,
-                       (const char *) up.v, up.s, up.ldv, tap, R);
+    // Split the third group across two 12-row tiles. Keep quantization and
+    // the up projection fused, with one wave per row in each tile.
+    if (NG == 3)
+        hipLaunchKernelGGL((k_v8_hc_upq<12, q4w_ws>), dim3(D / 64, 2), dim3(1024), 0, st, Ap, ws, !is_head ? 1 : 0, nw,
+                           (const char *) up.v, up.s, up.ldv, tap, R);
+    else
+        hipLaunchKernelGGL((k_v8_hc_upq<16, q4w_ws>), dim3(D / 64), dim3(1024), 0, st, Ap, ws, !is_head ? 1 : 0, nw,
+                           (const char *) up.v, up.s, up.ldv, tap, R);
     if (is_head) {
         hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R, 0);
+        if (R > 16) hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R, 16);
         hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(1024), 0, st, Ap, ws, wm, k.ob, R, 60);
         return;
     }
@@ -1340,7 +1362,8 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
         if (L.recr) {
             constexpr int NQ = QR_CCHL + QR_HVL * SS;
             q4w_gemv<0>(R, st, Ap, ws, (const char *) L.qkvz.v, L.qkvz.s, NQ);
-            hipLaunchKernelGGL((k_w_ba<2>), dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
+            if (NG == 3) hipLaunchKernelGGL((k_w_ba<3>), dim3(3 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
+            else         hipLaunchKernelGGL((k_w_ba<2>), dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
             hipLaunchKernelGGL(k_w_conv1d, dim3((QR_CCHL + 255) / 256, NS), dim3(256), 0, st, Ap, wm, il);
             hipLaunchKernelGGL(k_w_gdn_step, dim3(2 * QR_HVL, NS), dim3(512), 0, st, Ap, wm, il);
             hipLaunchKernelGGL(k_w_gdn_quant, dim3(R), dim3(512), 0, st, Ap, ws, wm, il);
@@ -1351,8 +1374,13 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
             const int idx_rows = L.index.raw ? (k.sp ? (NIDX + 1) * IDXD : IDXD) : 0;
             const int wkv_rows = 2 * HD + idx_rows;
             const dim3 gk((wkv_rows + 7) / 8);
-            if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
-            else      hipLaunchKernelGGL((k_w_wkv_idx<false>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+            if (R > 16) {
+                if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true, 24>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+                else      hipLaunchKernelGGL((k_w_wkv_idx<false, 24>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+            } else {
+                if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+                else      hipLaunchKernelGGL((k_w_wkv_idx<false>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+            }
             hipLaunchKernelGGL(k_w_qknorm_rope, dim3(R * (QR_HQL + 1)), dim3(512), 0, st, Ap, wm, il);
             if (L.index.raw) {
                 hipLaunchKernelGGL(k_w_qsa_pool_query, dim3(R), dim3(512), 0, st, Ap, wm, il, 1);
@@ -1367,6 +1395,8 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
             hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(R), dim3(512), 0, st, Ap, ws, -1);
             q4w_gemv<1>(R, st, Ap, ws, (const char *) L.wo.v, L.wo.s, D);
         }
+    } else if (R > 16) {
+        q4w_moe<24>(Ap, ws, il, R, st);
     } else {
         q4w_moe<16>(Ap, ws, il, R, st);
     }

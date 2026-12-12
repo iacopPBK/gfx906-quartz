@@ -193,7 +193,7 @@ struct q4_v8_meta {
     q4c_batch batch;
 };
 
-// the graph verifier's workspace for NT rows (the wide verify's MoE uses NT = 16)
+// the graph verifier's workspace for NT rows (the wide verify's MoE uses NT = 24)
 template <int NT>
 struct q4_vws {
     int8_t aq[NT * CY_ACT];
@@ -557,12 +557,14 @@ __global__ void __launch_bounds__(256) k_v8_hc_up(const q4c_args * Ap, q4_v8_ws 
 // Then wave t < VT finishes row t's 64 dims a lane each (gates, R * inv * norm terms summed in
 // stream order as k_v8_hc_up, its Q8 quant in-wave). Waves 0 .. VT-1 also quantize row t's li
 // first, after every load is issued.
-// VT: the rows it holds (8 here, 16 in the wide round), nr <= VT of them live.
+// VT: the rows it holds (8 here, 12 or 16 per wide tile), nr <= VT of them live.
 template <int VT, class WS = q4_v8_ws>
 __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws, int has_inj,
                                                     const float * nw, const char * uv_base,
                                                     const __half * us_base, int64_t uldv, int tap, int nr) {
     static_assert(VT <= 16, "a row a wave of the 16");
+    const int base = VT == 12 ? blockIdx.y * VT : 0;
+    nr = min(nr - base, VT);
     __shared__ int8_t s_aq[VT * HCR];
     __shared__ float s_as[VT * (HCR / 32)];
     __shared__ float s_g[HC][VT][64];
@@ -580,7 +582,7 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws
     float4 l4 = make_float4(0.f, 0.f, 0.f, 0.f);
     float rr[HC], nn[HC];
     if (wave < nr) {
-        const __amdgpu_buffer_rsrc_t rl = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[tw].li, (short) 0, HCR * 4, 0x00027000);
+        const __amdgpu_buffer_rsrc_t rl = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[base + tw].li, (short) 0, HCR * 4, 0x00027000);
         l4 = __builtin_bit_cast(float4, __builtin_amdgcn_raw_buffer_load_b128(rl, (unsigned int) lane * 16u, 0, 0));
     }
     qz_v4u wa[2], wb[2];
@@ -598,7 +600,7 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws
     }
     if (wave < nr) {
         const __amdgpu_buffer_rsrc_t rn = __builtin_amdgcn_make_buffer_rsrc((void *) nw, (short) 0, HCD * 4, 0x00027000);
-        const __amdgpu_buffer_rsrc_t rR = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[tw].R, (short) 0, HCD * 4, 0x00027000);
+        const __amdgpu_buffer_rsrc_t rR = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[base + tw].R, (short) 0, HCD * 4, 0x00027000);
         #pragma unroll
         for (int c = 0; c < HC; ++c) {
             nn[c] = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(rn, (unsigned int) ((c * D + dl) * 4), 0, 0));
@@ -618,7 +620,7 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws
                                                    | (((unsigned int) qz_q8_code(x2, id) & 0xffu) << 16)
                                                    | (((unsigned int) qz_q8_code(x3, id) & 0xffu) << 24);
         if ((lane & 7) == 0) s_as[tw * (HCR / 32) + (lane >> 3)] = qz_q8_scale(dq);
-        if (has_inj && blockIdx.x == 0 && lane < HC) Ap[tw].inj[lane] = Ap[tw].li[HCR + lane] * (1.f / HC);
+        if (has_inj && blockIdx.x == 0 && lane < HC) Ap[base + tw].inj[lane] = Ap[base + tw].li[HCR + lane] * (1.f / HC);
     }
     __syncthreads();
 
@@ -650,11 +652,11 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws
         float acc = 0.f;
         #pragma unroll
         for (int c = 0; c < HC; ++c)
-            acc += (rr[c] * Ap[tw].inv[c] * nn[c]) * qr_sigm(s_g[c][tw][lane]);
+            acc += (rr[c] * Ap[base + tw].inv[c] * nn[c]) * qr_sigm(s_g[c][tw][lane]);
         const float mv = acc * (1.f / HC);
-        Ap[tw].mixed[dl] = mv;
+        Ap[base + tw].mixed[dl] = mv;
         if (tap >= 0 && Ap[0].df_taps)
-            Ap[0].df_taps[((size_t) tw * 5 + tap) * D + dl] = mv;
+            Ap[0].df_taps[((size_t) (base + tw) * 5 + tap) * D + dl] = mv;
         float am = fabsf(mv);
         am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0xB1, 0xF, 0xF, true)));
         am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0x4E, 0xF, 0xF, true)));
@@ -663,8 +665,8 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws
         am = fmaxf(am, __shfl_xor(am, 16, 32));
         const float sc = am / 127.f;
         const float id = am > 0.f ? 127.f / am : 0.f;
-        ws->aq[tw * D + dl] = (int8_t) qz_q8_code(mv, id);
-        if ((lane & 31) == 0) ws->as[tw * (D / 32) + blockIdx.x * 2 + (lane >> 5)] = qz_q8_scale(sc);
+        ws->aq[(base + tw) * D + dl] = (int8_t) qz_q8_code(mv, id);
+        if ((lane & 31) == 0) ws->as[(base + tw) * (D / 32) + blockIdx.x * 2 + (lane >> 5)] = qz_q8_scale(sc);
     }
 }
 
@@ -1823,7 +1825,9 @@ __global__ void __launch_bounds__(VT > 16 ? 1024 : 512, VT > 16 ? 1 : 2) k_v8_mo
 // blocks get nine tiles and the rest get eight. Each tile takes one wave.
 template <int VT, class WS>
 __global__ void __launch_bounds__(576, 2) k_v8_moe_down_wide(const q4c_args * Ap, const WS * ws, int il, int nr) {
-    constexpr int H = 8;
+    // Two halves even at 24 rows: 120 blocks instead of a 180-block
+    // grid with a half-full second wave. Deduplicate over the whole half.
+    constexpr int H = VT / 2;
     constexpr int FL = FFE / 2;
     constexpr int ACT_E16 = NE_USED * (FL / 16);
     constexpr int ACT_E32 = NE_USED * (FL / 32);
@@ -1853,7 +1857,7 @@ __global__ void __launch_bounds__(576, 2) k_v8_moe_down_wide(const q4c_args * Ap
     }
     if (tid < nrem * NE_USED) s_wts[tid] = ws->wts[t0 * NE_USED + tid];
 
-    const unsigned int m_row = (tid < nu_all) ? ((ws->umask[tid] >> t0) & 0xffu) : 0u;
+    const unsigned int m_row = (tid < nu_all) ? ((ws->umask[tid] >> t0) & ((1u << H) - 1)) : 0u;
     const bool keep = m_row != 0u;
     const unsigned long long kb = __ballot(keep);
     if (wave < NWU && lane == 0) s_wcnt[wave] = __popcll(kb);

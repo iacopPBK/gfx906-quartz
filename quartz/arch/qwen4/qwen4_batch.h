@@ -262,10 +262,12 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     ops.swap = [](int, int) {};
 
     // QZ_Q4_WIDE_DF (on; 0 turns it off): batch streams draft with DFlash2 (each its slot's
-    // drafter ring, one drafter pass for all) and a round with drafts runs wide (16 rows over
+    // drafter ring, one drafter pass for all) and a round with drafts runs wide (up to 24 rows over
     // the streams, shared by acceptance); a round without runs the batch megakernel, whose
     // taps fill the rings too
     static const bool wide_df = qz_env_int("QZ_Q4_WIDE_DF", 1) != 0;
+    const bool allow24 = q4w_allow24();
+    long third_group = 0;
     const bool mtp_batch = engine.batch_mtp;
     const bool df_batch = !mtp_batch && wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
     double df_prop_ms = 0, df_fill_ms = 0;
@@ -280,7 +282,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     // round (the picks: each sampled row's candidates and the host's sampling)
     double k_mega = 1, k_wide = 1, k_pass = 1;
     const auto t_mega = [](int S) { return 5.3 + 1.7 * S + 0.4; };
-    const auto t_wide = [](int R, int S) { return 12.3 + 0.45 * R + 0.6 + 0.05 * R + 0.1 * S; };
+    const auto t_wide = [](int R, int S) { return 12.3 + 0.45 * R + 0.6 + 0.05 * R + 0.1 * S + (R > 16 ? 3.5 : 0.0); };
     const auto t_pass = [](int n) { return 1.2 + 0.42 * n; };
     long cost_mega = 0;
     double pick_read_ms = 0, pick_host_ms = 0;   // sampled wide rounds: candidates, host sampling
@@ -305,7 +307,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             nrep[j] = b.pend;
             if (b.smp) any_smp = true;
         }
-        // the rows: each stream's anchor, then its drafts when it drafts this round. The 16
+        // the rows: each stream's anchor, then its drafts when it drafts this round. The first 16
         // rows go: a first draft to every drafting stream, then draft by draft to the stream
         // whose next draft is likeliest accepted (its rate to the power of the draft's
         // index), while that is QZ_Q4_DF_MIN (0.3) or more
@@ -328,9 +330,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             rate[j] = (b.dacc_s + 0.6f * 2.f) / (b.dacc_t + 2.f);   // a prior of 0.6 over two drafts
             gain[j] = rate[j];
         }
-        // the most rows a round holds: QW_G, 16 (two row groups of 8). Rounds of 24 rows (three
-        // groups, removed) cost ~40% more than 16 for ~25% more tokens at 8 streams.
-        int left = QW_G - S;
+        int left = 16 - S;
         for (int j = 0; j < S && left > 0; ++j)   // every drafting stream its first draft first
             if (cap[j] >= 2 && (mtp_batch || gain[j] >= df_min)) { nrow[j] = 2; gain[j] *= rate[j]; --left; }
         for (; left > 0; --left) {
@@ -340,6 +340,17 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             if (bj < 0) break;
             nrow[bj]++;
             gain[bj] *= rate[bj];
+        }
+        // A partial third group pays most of the 24-row cost. For eight
+        // streams keep the extra rows balanced: otherwise the fastest streams
+        // finish early and leave a long tail of hard-to-predict streams.
+        // At p=.85 the second draft adds p²/(1+p) = 39% expected tokens,
+        // against ~7 ms more per ~22 ms round on gfx906.
+        if (allow24 && df_batch && S == Q4_BMAX) {
+            bool extend = true;
+            for (int j = 0; j < S; ++j)
+                if (nrow[j] != 2 || cap[j] < 3 || rate[j] < 0.85f || gain[j] < df_min) extend = false;
+            if (extend) std::fill_n(nrow, S, 3);
         }
         // with a sampled stream (its drafts accepted less often): the drafts only when the
         // time model gives more tokens a ms with them
@@ -629,6 +640,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 if (L[j]->pend > 0) { engine.commit_slot(slots[j], L[j]->pos, L[j]->pend); L[j]->pend = 0; }
             engine.batch_step(S, slots, vtoks, poses, prev1, prev2, any_smp ? nullptr : best_toks);
         }
+        third_group += R > 16;
         wide_rounds += wide;
         const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
         pf_step += step_ms;
@@ -865,6 +877,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         char b[64];
         snprintf(b, sizeof b, ", %.2f batch_step", pf_n ? pf_step / pf_n : 0.0);
         std::string o(b);
+        if (allow24) o += ", >16 rows " + std::to_string(third_group) + "/" + std::to_string(pf_n);
         if (mtp_batch && df_props) {
             char d[160];
             snprintf(d, sizeof d, ", MTP %ld proposals in %ld rounds (%.2f ms/round, %.2f accepted)",
@@ -1505,7 +1518,7 @@ void q4_ctx::mschk(int anchor, int pos) {
     // count (n_rep, rows replayed). Every row's final residual R and picked token must equal
     // the graph verifier's T8 round on that stream's tokens (rows past the stream's are
     // causal, so the first T match), and its second round at the same n_rep. Then the
-    // replay round's time per shape and the first round's for 16-row shapes (graph, median of 5).
+    // replay round's time per shape and the first round's for shapes of 16+ rows (graph, median of 5).
     if (mschk_mode == 7 && E.Y[0].v8_ws && E.Y[1].v8_ws && E.use_batch && pos + QW_G < E.capacity && n > 64) {
         const auto own_tail = [&](int j) {
             for (int lp = pos >> 6; lp <= (pos + QW_G - 1) >> 6 && lp < (int) bs[j].tab.size(); ++lp) {
@@ -1534,6 +1547,8 @@ void q4_ctx::mschk(int anchor, int pos) {
             }
         struct wshape { const char * name; std::vector<int> T; };
         const wshape shapes[] = {
+            {"8x3", {3, 3, 3, 3, 3, 3, 3, 3}}, {"3x8", {8, 8, 8}},
+            {"2+8+6+8", {2, 8, 6, 8}}, {"8+8+1", {8, 8, 1}},
             {"2x8", {8, 8}}, {"4x4", {4, 4, 4, 4}}, {"8x2", {2, 2, 2, 2, 2, 2, 2, 2}},
             {"1+3+4+8", {1, 3, 4, 8}}, {"8x1", {1, 1, 1, 1, 1, 1, 1, 1}},
             {"2x1", {1, 1}}, {"4x1", {1, 1, 1, 1}}, {"6x1", {1, 1, 1, 1, 1, 1}},

@@ -109,7 +109,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Context** | Default 262,144 tokens (engine supports up to 1M as VRAM allows) |
 | **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
 | **Four cards** | Experimental (`make tp4`): two TP2 pairs in a pipeline, plain or MTP only; not yet validated on four physical GPUs |
-| **Concurrent serving** | A sequence store and continuous batching of up to 8 requests, greedy or sampled, with or without images; a new request joins a running batch between rounds. With the DFlash2 drafter each stream drafts, in rounds of up to 16 rows shared by acceptance; without it each stream gets one row a round. Every stream gives exactly its solo tokens, greedy and seeded sampled. 2 / 4 / 8 streams with the drafter: about 300 / 378 / 478 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
+| **Concurrent serving** | A sequence store and continuous batching of up to 8 requests, greedy or sampled, with or without images; a new request joins a running batch between rounds. DFlash2 and optional batch MTP verify up to 24 rows when acceptance is high. Without drafting each stream gets one row per round. Every stream gives exactly its solo tokens, greedy and seeded sampled. 2 / 4 / 8 streams with the drafter: about 300 / 378 / 478 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
 
 <img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
 

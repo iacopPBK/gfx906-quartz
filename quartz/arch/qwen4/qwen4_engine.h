@@ -710,7 +710,7 @@ struct q4c_engine : qr_engine {
     bool wide_on = false;
     bool wide_graphs = true;
 
-    // the 16 rows' buffers on every card: the verify rows', then QW_G - Q4_TMAX more as they
+    // the wide rows' buffers on every card: the verify rows', then QW_G - Q4_TMAX more as they
     // are allocated (the same sizes)
     void wide_init() {
         if (wide_on) return;
@@ -720,7 +720,7 @@ struct q4c_engine : qr_engine {
             auto & Q = Y[c];
             const auto & K = C[c];
             const int nvl = Q.h.nvl;
-            for (int t = 0; t < QW_G; ++t) {
+            for (int t = 0; t < q4w_capacity(); ++t) {
                 Q.w_bound[t] = -1;
                 if (t < Q4_TMAX) { Q.w_rows[t] = Q.rows[t]; continue; }
                 auto & S = Q.w_rows[t];
@@ -827,7 +827,7 @@ struct q4c_engine : qr_engine {
         int row_slot[QW_G];
         for (int s = 0; s < NS; ++s) {
             const int T = nrow[s];
-            if (T < 1 || T > Q4_TMAX || R + T > QW_G) throw qr_error{};
+            if (T < 1 || T > Q4_TMAX || R + T > q4w_capacity()) throw qr_error{};
             m.sb[s] = R;
             m.n_rep[s] = n_rep[s];
             const bool sp = sparse_attention && (pos0[s] + T - 1) >= QSA_FIRST;
