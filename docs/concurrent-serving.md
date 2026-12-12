@@ -40,6 +40,13 @@ arch opts in with `supports_yield()`; the three models stop from every decode lo
 between prefill chunks, image requests included (the continuation rebuilds the image rows
 and RoPE positions; an image row is keyed by its image's content).
 
+On Qwen4 a yield always parks the decode-end state, so the continuation gives exactly the
+tokens the request would have given alone. In an MTP stretch the pending round is carried
+over, and the continuation re-enters the MTP loop at that round. When it decodes alone, it
+stays on MTP for the rest of the request. In a DFlash2 stretch the request first leaves as
+a switch to MTP would (pending rows committed, MTP rows caught up), and the continuation
+computes only the last row again.
+
 A batch runs as a step loop: no clock ends it. Between rounds it takes
 queued batchable requests while it has free slots, and runs queued exclusive work (an image
 encode) without ending. When one stream is left, it **continues alone from its batch slot**:

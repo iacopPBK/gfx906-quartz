@@ -810,7 +810,9 @@ public:
                 return T_run - 1;
             };
             const bool df_on = fast_draft && engine.use_verify;
-            if (df_on && engine.use_mtp && q40_switch_enabled() && max_new > 1) {
+            // a carried MTP round resumes in the MTP loop (the switch and DFlash2 loops
+            // do not take a carried round)
+            if (df_on && engine.use_mtp && q40_switch_enabled() && max_new > 1 && !rr_live) {
                 // Dynamic MTP <-> DFlash2 switch:
                 //   - Start in MTP (safe low-overhead baseline).
                 //   - Promote MTP -> DFlash2 when MTP saturates (consecutive full-accept rounds)
@@ -907,8 +909,25 @@ public:
                 while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
                     if ((why = flush())) break;
                     // the round boundary (the anchor emitted, not fed): a yield ends here as
-                    // the MTP loop's does; the exit below commits the pending rows
-                    if (yield_flag.load()) { why = 5; break; }
+                    // the MTP loop's does. In an MTP stretch the round rides along as the MTP
+                    // loop's (its pending rows stay staged, the resume re-enters the MTP loop
+                    // at the round). In a DFlash2 stretch it leaves as a switch to MTP would
+                    // (the pending rows committed, the MTP K/V caught up), the resume
+                    // recomputes row f as after the prefill. Either way the swap-out takes
+                    // the decode-end snapshot (the old exit fell back to the prefill's: rows
+                    // recomputed through the batch rounds are not bit-equal)
+                    if (yield_flag.load()) {
+                        why = 5;
+                        if (in_df) {
+                            if (pending_rows > 0) engine.commit_pending((int) engine.toks.size(), pending_rows);
+                            prev_n_acc = 0;
+                            last_pos = -1;
+                        }
+                        pending_rows = 0;
+                        flush_mtp_defer();
+                        mtp_ran = true;
+                        break;
+                    }
                     const int anchor = next;
                     const int pos = (int) engine.toks.size();
                     const int rem = max_new - st.n_gen;
@@ -917,6 +936,7 @@ public:
                     if (!in_df) {
                         if (room < T_mtp) break;
                         const auto rt0 = clock::now();
+                        last_pos = pos;
                         int vtoks[Q4_TMAX] = {anchor};
                         int vbest[Q4_TMAX] = {};
                         // a lookup round when the history repeats (the plan as the MTP loop's)
@@ -1198,6 +1218,7 @@ public:
                             sw_catchup_ms += std::chrono::duration<double, std::milli>(clock::now() - st0).count();
                             flush_mtp_defer();
                             prev_n_acc = 0;
+                            last_pos = -1;   // no MTP round to carry yet (a yield here recomputes row f)
                             for (int c = 0; c < 2; ++c) draft_hid[c] = engine.C[c].mtp_hidden;
                             in_df = false;
                             // Exponential backoff on failed probes (exited within 2 * df_win_tok
@@ -1246,7 +1267,7 @@ public:
                             tot_df_rnd ? (double) tot_df_tok / tot_df_rnd : 0.0, tot_df_acc, tot_df_prop,
                             tot_ms, tot_ms > 0 ? (tot_mtp_tok + tot_df_tok) * 1000.0 / tot_ms : 0.0);
                 }
-            } else if (df_on && max_new > 1) {
+            } else if (df_on && max_new > 1 && !rr_live) {
                 per_round = true;
                 df_ran = true;
                 st.dspine = 3;
