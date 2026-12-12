@@ -268,6 +268,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     static const bool wide_df = qz_env_int("QZ_Q4_WIDE_DF", 1) != 0;
     const bool df_batch = wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
     double df_prop_ms = 0, df_fill_ms = 0;
+    long df_fill_direct = 0, df_fill_capture = 0, df_fill_replay = 0;
     long df_props = 0, df_acc = 0, df_calls = 0, df_chk = 0, df_bad = 0, wide_rounds = 0;
     double df_ms_n[Q4_BMAX + 1] = {};
     int df_cnt_n[Q4_BMAX + 1] = {};
@@ -639,7 +640,10 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             for (int lc = 0; lc < 2; ++lc) {
                 const int c = Q4_HEAD0 + lc;
                 engine.on(c);
-                engine.df_cache->fill_streams(lc, engine.Y[c].w_taps, R, S, r0, nacc, fpos, slots, 0);
+                const auto mode = engine.df_cache->fill_streams(lc, engine.Y[c].w_taps, R, S, r0, nacc, fpos, slots, 0);
+                df_fill_direct += mode == q4_df_cache::fill_mode::direct;
+                df_fill_capture += mode == q4_df_cache::fill_mode::capture;
+                df_fill_replay += mode == q4_df_cache::fill_mode::replay;
             }
             for (int lc = 0; lc < 2; ++lc) { engine.on(Q4_HEAD0 + lc); QR_CHECK(hipStreamSynchronize(0)); }
             for (int j = 0; j < S; ++j) {
@@ -725,6 +729,9 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             snprintf(d, sizeof d, ", drafts %ld in %ld passes (%.2f ms a pass, %.2f accepted), %.2f fill/rnd%s",
                      df_props, df_calls, df_prop_ms / std::max(1L, df_calls), (double) df_acc / df_props, pf_n ? df_fill_ms / pf_n : 0.0,
                      df_chk ? (df_bad ? ", BATCHED PROPOSALS DIFFER" : ", batched proposals = solo") : "");
+            o += d;
+            snprintf(d, sizeof d, ", fill GPU calls %ld direct/%ld capture/%ld replay",
+                     df_fill_direct, df_fill_capture, df_fill_replay);
             o += d;
             snprintf(d, sizeof d, ", %ld of %d rounds wide (%ld plain by the time model: x%.2f wide, x%.2f plain, x%.2f pass)",
                      wide_rounds, pf_n, cost_mega, k_wide, k_mega, k_pass);

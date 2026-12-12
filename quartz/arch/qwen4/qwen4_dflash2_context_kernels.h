@@ -93,23 +93,27 @@ __global__ void df_context_norm(float * x, const float * weight, float eps) {
 // theta = pos * base^(-2r/128) and the split-half rotation
 // (a, b) -> (a*cos - b*sin, a*sin + b*cos). Compute the phase in F64
 // so large absolute positions do not amplify rounding of the frequencies.
-__global__ void df_context_key(float * k, const float * weight, const int * positions,
-                               const double * inv_freq, float eps, int n_heads, int first_pos) {
-    const int r = threadIdx.x;
-    float * kh = k + ((size_t) blockIdx.y * n_heads + blockIdx.x) * 128;
-    const float a = kh[r];
-    const float b = kh[r + 64];
+__device__ __forceinline__ float2 df_context_rotate(float a, float b, const float * weight,
+                                                      const double * inv_freq, float eps, int pos, int r) {
     const float sum = qz_wsum(a * a + b * b);
     const float s = sqrtf(sum / 128.0f + eps);
     const float an = a / s * weight[r];
     const float bn = b / s * weight[r + 64];
-    const int pos = positions ? positions[blockIdx.y] : first_pos + (int) blockIdx.y;
     const double theta = pos * inv_freq[r];
     double sin_theta, cos_theta;
     sincos(theta, &sin_theta, &cos_theta);
     const float c = (float) cos_theta, sn = (float) sin_theta;
-    kh[r]      = an * c - bn * sn;
-    kh[r + 64] = an * sn + bn * c;
+    return make_float2(an * c - bn * sn, an * sn + bn * c);
+}
+
+__global__ void df_context_key(float * k, const float * weight, const int * positions,
+                               const double * inv_freq, float eps, int n_heads, int first_pos) {
+    const int r = threadIdx.x;
+    float * kh = k + ((size_t) blockIdx.y * n_heads + blockIdx.x) * 128;
+    const int pos = positions ? positions[blockIdx.y] : first_pos + (int) blockIdx.y;
+    const float2 rotated = df_context_rotate(kh[r], kh[r + 64], weight, inv_freq, eps, pos, r);
+    kh[r] = rotated.x;
+    kh[r + 64] = rotated.y;
 }
 
 }  // namespace q40

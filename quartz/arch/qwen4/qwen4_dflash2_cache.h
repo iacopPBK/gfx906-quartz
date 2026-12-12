@@ -1,11 +1,32 @@
 // Included inside q40 after qwen4_ref.h. Each card owns one draft K/V head.
 #pragma once
 
+struct q4_df_fill_row {
+    __half * key, * value;
+    int pos;
+};
+
+__global__ void df_context_store_rows(const float * k, const float * v, const float * weight,
+                                      const double * freq, float eps, const q4_df_fill_row * rows, size_t layer) {
+    const auto row = rows[blockIdx.x];
+    if (!row.key) return;
+    const int r = threadIdx.x;
+    const int src = blockIdx.x * DF_KV_HEAD_DIM + r;
+    const size_t dst = layer + (size_t) (row.pos % DF_KV_WINDOW) * DF_KV_HEAD_DIM + r;
+    const float2 rotated = df_context_rotate(k[src], k[src + 64], weight, freq, eps, row.pos, r);
+    row.key[dst] = __float2half_rn(rotated.x);
+    row.key[dst + 64] = __float2half_rn(rotated.y);
+    row.value[dst] = __float2half_rn(v[src]);
+    row.value[dst + 64] = __float2half_rn(v[src + 64]);
+}
+
 struct q4_df_cache {
     static constexpr int layers = std::size(DF_TAP_LAYERS);
     static constexpr int input = layers * D, tile = 64, head = DF_KV_HEAD_DIM;
     static constexpr int tap_rows = P4_M < DF_KV_WINDOW ? P4_M : DF_KV_WINDOW;
     static constexpr size_t plane = (size_t) DF_KV_WINDOW * head;
+
+    enum class fill_mode { skipped, direct, capture, replay };
 
     struct card {
         qz_loader weights;
@@ -16,6 +37,11 @@ struct q4_df_cache {
         __half * ring_k = nullptr, * ring_v = nullptr;
         double * freq = nullptr;
         __half * slot_k[8] = {}, * slot_v[8] = {};   // the batch slots' rings (allocated on first use)
+        q4_df_fill_row * fill_h = nullptr, * fill_d = nullptr;
+        const float * graph_taps = nullptr;
+        hipStream_t fill_capture = nullptr;
+        hipGraphExec_t fill_graph[tile + 1] = {};
+        bool fill_graph_ok = true;
     } cards[2];
     float eps = 0;
 
@@ -28,6 +54,10 @@ struct q4_df_cache {
             if (hipSetDevice(qz_dev_of(c)) != hipSuccess) continue;
             (void) hipDeviceSynchronize();
             auto & b = cards[c];
+            for (auto exec : b.fill_graph) if (exec) (void) hipGraphExecDestroy(exec);
+            if (b.fill_capture) (void) hipStreamDestroy(b.fill_capture);
+            if (b.fill_h) (void) hipHostFree(b.fill_h);
+            if (b.fill_d) (void) qz_dfree(b.fill_d);
             for (const auto & t : b.weights.ts) {
                 if (t.vals) (void) qz_dfree(t.vals);
                 if (t.scal) (void) qz_dfree(t.scal);
@@ -154,25 +184,65 @@ struct q4_df_cache {
 
     // a wide round's rows into the slots' rings: taps [R][input] (the round's rows), stream s's
     // rows r0[s] .. r0[s] + nacc[s] - 1 at positions pos[s] .. into slot sl[s]'s ring
-    void fill_streams(int c, const float * taps, int R, int NS, const int * r0, const int * nacc,
-                      const int * pos, const int * sl, hipStream_t stream) {
+    fill_mode fill_streams(int c, const float * taps, int R, int NS, const int * r0, const int * nacc,
+                           const int * pos, const int * sl, hipStream_t stream) {
         auto & b = cards[c];
-        const int n = R;
-        df_context_quant<<<n * (input / 256), 256, 0, stream>>>(taps, b.codes, b.scales);
-        proj(b, *b.fc, b.enc, n, stream);
-        df_context_norm<<<n, 256, 0, stream>>>(b.enc, b.enc_norm, eps);
-        df_context_quant<<<n * (D / 256), 256, 0, stream>>>(b.enc, b.codes, b.scales);
-        for (int il = 0; il < layers; ++il) {
-            proj(b, *b.key[il], b.k, n, stream);
-            proj(b, *b.value[il], b.v, n, stream);
-            for (int s = 0; s < NS; ++s) {
-                if (nacc[s] <= 0 || !b.slot_k[sl[s]]) continue;
-                float * k = b.k + (size_t) r0[s] * head, * v = b.v + (size_t) r0[s] * head;
-                df_context_key<<<dim3(1, nacc[s]), 64, 0, stream>>>(k, b.key_norm[il], nullptr, b.freq, eps, 1, pos[s]);
-                df_kv_store<<<nacc[s], head, 0, stream>>>(k, v, b.slot_k[sl[s]] + il * plane, b.slot_v[sl[s]] + il * plane, pos[s]);
-            }
+        if (!b.fill_h) QR_CHECK(hipHostMalloc(&b.fill_h, tile * sizeof(q4_df_fill_row), hipHostMallocPortable));
+        if (!b.fill_d) QR_CHECK(qz_dmalloc(&b.fill_d, tile * sizeof(q4_df_fill_row), "dflash2 fill rows"));
+        // The batch scheduler drains both fill streams before reusing these rows.
+        std::fill_n(b.fill_h, R, q4_df_fill_row{});
+        bool any = false;
+        for (int s = 0; s < NS; ++s) {
+            if (nacc[s] <= 0 || !b.slot_k[sl[s]]) continue;
+            for (int j = 0; j < nacc[s]; ++j)
+                b.fill_h[r0[s] + j] = {b.slot_k[sl[s]], b.slot_v[sl[s]], pos[s] + j};
+            any = true;
         }
-        QR_CHECK(hipGetLastError());
+        if (!any) return fill_mode::skipped;
+        QR_CHECK(hipMemcpyAsync(b.fill_d, b.fill_h, R * sizeof(q4_df_fill_row), hipMemcpyHostToDevice, stream));
+
+        auto enqueue = [&](hipStream_t st) {
+            df_context_quant<<<R * (input / 256), 256, 0, st>>>(taps, b.codes, b.scales);
+            proj(b, *b.fc, b.enc, R, st);
+            df_context_norm<<<R, 256, 0, st>>>(b.enc, b.enc_norm, eps);
+            df_context_quant<<<R * (D / 256), 256, 0, st>>>(b.enc, b.codes, b.scales);
+            for (int il = 0; il < layers; ++il) {
+                proj(b, *b.key[il], b.k, R, st);
+                proj(b, *b.value[il], b.v, R, st);
+                df_context_store_rows<<<R, 64, 0, st>>>(b.k, b.v, b.key_norm[il], b.freq, eps, b.fill_d, il * plane);
+            }
+            return hipGetLastError();
+        };
+
+        // The wide verifier owns a stable taps allocation on each GPU. Use direct
+        // launches if a different producer supplies the taps.
+        if (!b.graph_taps) b.graph_taps = taps;
+        if (!b.fill_graph_ok || b.graph_taps != taps || qz_env_on("QZ_NO_GRAPHS") ||
+            qz_env_int("QZ_Q4_DF_FILL_GRAPH", 0) == 0) {
+            QR_CHECK(enqueue(stream));
+            return fill_mode::direct;
+        }
+        hipGraphExec_t & exec = b.fill_graph[R];
+        fill_mode mode = fill_mode::replay;
+        if (!exec) {
+            // Keep capture failures off the stream used by the scheduler.
+            hipError_t err = b.fill_capture ? hipSuccess :
+                hipStreamCreateWithFlags(&b.fill_capture, hipStreamNonBlocking);
+            if (err == hipSuccess)
+                err = qz_graph_capture(b.fill_capture, hipStreamCaptureModeRelaxed, exec,
+                                       [&] { return enqueue(b.fill_capture); });
+            if (err != hipSuccess) {
+                b.fill_graph_ok = false;
+                (void) hipGetLastError();
+                fprintf(stderr, "qwen4: DFlash2 cache fill graph failed on HIP %d: %s\n",
+                        qz_dev_of(c), hipGetErrorString(err));
+                QR_CHECK(enqueue(stream));
+                return fill_mode::direct;
+            }
+            mode = fill_mode::capture;
+        }
+        QR_CHECK(hipGraphLaunch(exec, stream));
+        return mode;
     }
 
     void fill(int c, int first_pos, int rows, hipStream_t stream) {
