@@ -11,6 +11,31 @@ format, the monitor's shaping — are checked by the engine-free gates in
 answers. They run on a laptop and they fail on shapes a greedy A/B cannot see.
 Anything that computes still goes through the comparison below.
 
+## Qwen4 Pi kernel profile
+
+Run `make lib` first, then `python3 tests/python/profile_qwen4_pi.py` with both MI50s free.
+The benchmark takes the Quartz GPU lock and starts its own loopback server on a free port.
+It needs Pi, Node 24, rocprofv3 and the full model files. Set `MODEL`, `DRAFTER` and
+`MMPROJ` to override the paths listed in the script. Allow several GB for the raw trace.
+
+Eight isolated Pi sessions review repository files using the read tool and one attached
+chart. The server uses 524288 context, vision, sampling, DFlash2, solo MTP switching,
+the KV pool and store, and adaptive wide batches. Check the >16 row count in the report
+to see whether the workload qualified for wider verification.
+
+The default `--seconds 300` targets about five minutes including model load and reserves
+17% for trace output and processing. `--tokens 1024` caps each completion, including
+tool turns. The deadline can interrupt a final turn. Timing varies with the host and
+trace size. The script applies these limits only to the benchmark server.
+
+Open `profile.html` in the reported `build/pi-profile/<run>` directory. The kernel share
+is the fraction of summed dispatch durations across the selected agents. Concurrent
+dispatches overlap in wall time. The overview includes kernel launches from the first
+Pi request through the last response. The raw profiler CSV also includes startup.
+Use `python3 tests/python/profile_qwen4_pi.py --summarize build/pi-profile/<run>` to
+regenerate the report without using the GPUs. The run directory contains Pi transcripts
+and request traces, including code and image data.
+
 ## Greedy A/B
 
 Greedy decoding is deterministic: two builds that compute the same thing
