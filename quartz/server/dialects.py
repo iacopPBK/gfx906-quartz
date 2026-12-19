@@ -338,7 +338,154 @@ class _InklingStream:
         return self.calls
 
 
-DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling}
+class NemoChonk(Dialect):
+    """Mistral 5 / NemoChonk dialect: optional [THINK]...[/THINK] reasoning blocks."""
+    template_tags = (
+        "<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]",
+        "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+        "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[TOOL_RESULTS]",
+        "[/TOOL_RESULTS]", "[TOOL_CONTENT]", "[ARGS]", "[CALL_ID]",
+        "[IMG]", "[IMG_BREAK]", "[IMG_END]",
+    )
+    _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
+    _tool_tags = frozenset((b"[TOOL_CALLS]", b"[ARGS]", b"[CALL_ID]"))
+
+    def think_open(self, rendered):
+        return rendered.rstrip().endswith("[THINK]")
+
+    def output_specials(self, think_open, tools):
+        return (self._reason_tags | self._tool_tags) if tools else self._reason_tags
+
+    @staticmethod
+    def _parse_tool_calls(text):
+        if "[TOOL_CALLS]" not in text:
+            return text, []
+        head, tail = text.split("[TOOL_CALLS]", 1)
+        out = []
+        for idx, chunk in enumerate(tail.split("[TOOL_CALLS]")):
+            chunk = chunk.strip()
+            if not chunk or "[ARGS]" not in chunk:
+                continue
+            name, raw_args = chunk.split("[ARGS]", 1)
+            name = name.strip()
+            if "[CALL_ID]" in name:
+                name = name.split("[CALL_ID]", 1)[0].strip()
+            raw_args = raw_args.strip()
+            try:
+                parsed = json.loads(raw_args)
+                args_str = json.dumps(parsed, ensure_ascii=False)
+            except Exception:
+                args_str = raw_args
+            out.append({
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            })
+        return head.rstrip(), out
+
+    def parse(self, text, think_open, tools, complete=True):
+        if "[/THINK]" in text:
+            r, c = text.split("[/THINK]", 1)
+            c, tc = self._parse_tool_calls(c.lstrip("\n")) if tools else (c.lstrip("\n"), [])
+            return r.replace("[THINK]", "").strip(), c, tc
+        if think_open or text.lstrip().startswith("[THINK]"):
+            return text.replace("[THINK]", "").strip(), "", []
+        c, tc = self._parse_tool_calls(text) if tools else (text, [])
+        return None, c, tc
+
+    def stream(self, think_open, tools, reasoning, content, calls):
+        parse_tc = self._parse_tool_calls
+        class _Stream:
+            def __init__(self):
+                self.think = think_open
+                self.in_tools = False
+                self.buf = ""
+                self.tool_buf = ""
+                self.started = think_open
+                self.lead_nl = False
+            def _flush_think(self, s):
+                return reasoning(s) if s else True
+            def _flush_content(self, s):
+                if not s:
+                    return True
+                if self.lead_nl:
+                    s = s.lstrip("\n")
+                    if s:
+                        self.lead_nl = False
+                if not s:
+                    return True
+                if not tools:
+                    return content(s)
+                if self.in_tools:
+                    self.tool_buf += s
+                    return True
+                self.buf += s
+                idx = self.buf.find("[TOOL_CALLS]")
+                if idx >= 0:
+                    head = self.buf[:idx]
+                    self.tool_buf = self.buf[idx:]
+                    self.buf = ""
+                    self.in_tools = True
+                    return content(head) if head else True
+                if len(self.buf) > 11:
+                    out = self.buf[:-11]
+                    self.buf = self.buf[-11:]
+                    return content(out)
+                return True
+            def feed(self, s):
+                if not self.started:
+                    self.buf += s
+                    t = self.buf.lstrip()
+                    if "[THINK]".startswith(t) and len(t) < 7:
+                        return True
+                    self.started = True
+                    if t.startswith("[THINK]"):
+                        self.think = True
+                        self.buf = t[7:]
+                    else:
+                        out = self.buf
+                        self.buf = ""
+                        return self._flush_content(out)
+                elif self.think:
+                    self.buf += s
+                else:
+                    return self._flush_content(s)
+                if self.think:
+                    idx = self.buf.find("[/THINK]")
+                    if idx >= 0:
+                        r = self.buf[:idx]
+                        c = self.buf[idx + 8:]
+                        self.think = False
+                        self.buf = ""
+                        self.lead_nl = True
+                        ok = self._flush_think(r)
+                        return self._flush_content(c) if ok else False
+                    if len(self.buf) > 7:
+                        out = self.buf[:-7]
+                        self.buf = self.buf[-7:]
+                        return self._flush_think(out)
+                    return True
+                return True
+            def close(self, complete=True):
+                if self.buf:
+                    if self.think:
+                        self._flush_think(self.buf.replace("[THINK]", ""))
+                    elif not self.in_tools:
+                        content(self.buf)
+                    self.buf = ""
+                if self.tool_buf:
+                    head, tc = parse_tc(self.tool_buf)
+                    self.tool_buf = ""
+                    if head:
+                        content(head)
+                    if tc:
+                        calls(tc)
+                    return tc
+                return []
+        return _Stream()
+
+
+DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling, "nemochonk": NemoChonk}
 
 
 def for_arch(arch):

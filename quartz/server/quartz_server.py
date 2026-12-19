@@ -392,13 +392,18 @@ class Engine:
         return out
 
     def expand_images(self, prompt, imgs):
-        """Expand each <|image_pad|> to nx * ny tokens, one pad per image."""
+        """Expand each image pad token to its encoded vision tokens, one pad per image."""
         out, k = [], 0
         for t in prompt:
             if t == self.img_pad:
                 if k >= len(imgs):
                     raise ValueError("more image tokens than images")
-                out += [t] * (imgs[k][1] * imgs[k][2])
+                nx, ny = imgs[k][1], imgs[k][2]
+                if self.arch == "nemochonk":
+                    # Pixtral: nx*ny merged patches + (ny-1) [IMG_BREAK] rows encoded in vision, followed by [IMG_END] (13)
+                    out += [t] * (nx * ny + ny - 1) + [13]
+                else:
+                    out += [t] * (nx * ny)
                 k += 1
             else:
                 out.append(t)
@@ -412,6 +417,63 @@ class Engine:
         args = {"messages": messages, "add_generation_prompt": True}
         if tools:
             args["tools"] = tools
+        if self.arch == "nemochonk":
+            # Mistral's Jinja template enforces ns.index parity over all 'user' and plain-'assistant'
+            # messages (skipping 'assistant' with tool_calls and 'tool' messages), plus non-empty
+            # plain-assistant content and at most one leading 'system' message.
+            def _to_text(c):
+                if c is None:
+                    return ""
+                if isinstance(c, str):
+                    return c
+                if isinstance(c, list):
+                    return "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+                return str(c)
+            def _merge_content(a, b):
+                if isinstance(a, list) or isinstance(b, list):
+                    la = a if isinstance(a, list) else ([{"type": "text", "text": str(a)}] if a else [])
+                    lb = b if isinstance(b, list) else ([{"type": "text", "text": str(b)}] if b else [])
+                    return la + lb
+                sa, sb = str(a or ""), str(b or "")
+                return (sa + "\n\n" + sb) if (sa and sb) else (sa or sb)
+            sys_parts, rest = [], []
+            expect_user = True
+            for m in messages:
+                role = m.get("role", "")
+                if role in ("system", "developer"):
+                    t = _to_text(m.get("content"))
+                    if t:
+                        sys_parts.append(t)
+                    continue
+                m = dict(m)
+                has_tc = bool(m.get("tool_calls"))
+                if role == "user":
+                    if not expect_user:
+                        if rest and rest[-1].get("role") == "user":
+                            rest[-1]["content"] = _merge_content(rest[-1].get("content"), m.get("content"))
+                            continue
+                        rest.append({"role": "assistant", "content": " "})
+                    if m.get("content") is None:
+                        m["content"] = ""
+                    rest.append(m)
+                    expect_user = False
+                elif role == "assistant" and not has_tc:
+                    c = m.get("content")
+                    if c is None or c == "" or (isinstance(c, list) and len(c) == 0):
+                        m["content"] = " "
+                    if expect_user:
+                        if rest and rest[-1].get("role") == "assistant" and not rest[-1].get("tool_calls"):
+                            rest[-1]["content"] = _merge_content(rest[-1].get("content"), m.get("content"))
+                            continue
+                        rest.append({"role": "user", "content": " "})
+                    rest.append(m)
+                    expect_user = True
+                else:
+                    rest.append(m)
+            norm = ([{"role": "system", "content": "\n\n".join(sys_parts)}] if sys_parts else []) + rest
+            args["messages"] = norm
+            args.setdefault("bos_token", "<s>")
+            args.setdefault("eos_token", "</s>")
         args.update(kwargs or {})
         return self.template.render(**args)
 
@@ -1600,12 +1662,15 @@ class Handler(BaseHTTPRequestHandler):
 
     _QWEN4_EFFORT = {"off": "off", "none": "off", "minimal": "low", "low": "low",
                      "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
+    _NEMOCHONK_EFFORT = {"off": "low", "none": "low", "minimal": "low", "low": "low",
+                         "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
 
     def _effort(self, v):
         """A reasoning_effort the loaded model takes, as the template wants it: one of the
         names above, or for Inkling a number in 0..0.99. Anything else is a 400 that lists
         what this model accepts."""
-        names = self._QWEN4_EFFORT if self.eng.arch == "qwen4exp" else self._EFFORTS
+        names = self._QWEN4_EFFORT if self.eng.arch == "qwen4exp" else (
+            self._NEMOCHONK_EFFORT if self.eng.arch == "nemochonk" else self._EFFORTS)
         if isinstance(v, str) and v.strip().lower() in names:
             return v.strip().lower()
         if self.eng.arch == "inkling2_loop" and not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= v <= 0.99:
@@ -1703,6 +1768,11 @@ class Handler(BaseHTTPRequestHandler):
                 kw["reasoning_effort"] = "off"
                 kw["enable_thinking"] = False
                 return kw, True
+            return kw, False
+        if self.eng.arch == "nemochonk":
+            eff = kw.get("reasoning_effort")
+            if eff is not None:
+                kw["reasoning_effort"] = self._NEMOCHONK_EFFORT[self._effort(eff)]
             return kw, False
         if off and self.eng.arch == "qwen35":
             kw.pop("reasoning_effort", None)
@@ -2194,8 +2264,8 @@ def main():
         check.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         check.restype = ctypes.c_int
         sys.exit(0 if check(os.fsencode(args.model), os.fsencode(args.drafter)) == 0 else 1)
-    if args.tp != 2 and args.mmproj:
-        ap.error("--mmproj is two cards only (the vision encoders split in two)")
+    if args.tp not in (2, 4) and args.mmproj:
+        ap.error("--mmproj requires --tp 2 or --tp 4")
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
     if args.reasoning_effort == "template":
         args.reasoning_effort = None
