@@ -83,6 +83,7 @@ rather than a guess.
 | `stream` | Server-sent events, OpenAI format |
 | `tools` | Rendered by the chat template; calls come back as `tool_calls`, without `tools` the call text stays in `content` |
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, in any case, on every model. Qwen3.8: `minimal`/`low` → `low`, `high`/`xhigh`/`max` → `xhigh`; Qwen4: `minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `xhigh` (and `off`); NemoChonk: `none`/`minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `max` (and `off` → `low`); Inkling takes the same names and also a number 0..0.99. `none` turns thinking off: the answer opens directly (NemoChonk has no off switch and thinks at `low`). Anything else is a 400 listing what the model takes. Default from `--reasoning-effort` |
+| `thinking_budget_tokens`, `reasoning_budget` | Max thinking tokens before closing the thinking tag and continuing the answer once from the prefix cache (`-1` disables; default from `--thinking-budget`). Also accepted inside `chat_template_kwargs` (top-level wins). Applies to dialects that implement `left_thinking` (Qwen, Qwen4, NemoChonk) |
 | `chat_template_kwargs` | Passed to the template, e.g. `{"enable_thinking": false}` (thinking off; on NemoChonk, `low` effort); a `reasoning_effort` here wins, and is checked like the field above |
 | `ignore_eos` | Keep generating past the end-of-answer token |
 | `return_tokens` | Add the generated token ids to the response as `tokens` |
@@ -107,7 +108,7 @@ field, before anything is rendered or sent to the engine.
 | `Content-Length` | Required on a `POST`; not a number, negative or over 64 MiB is refused without reading the body (413 for the size), and the connection closes |
 | Body | A JSON object: a list, a string, a number or null is a 400 |
 | Numbers | `max_tokens`, `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `typical_p`, `dry_multiplier`, `xtc_probability`: finite numbers, integers where they are counts; NaN, inf and booleans are refused |
-| Ranges | `max_tokens` and `max_completion_tokens` at least 1, `temperature` >= 0, `0 < top_p <= 1`, `0 <= min_p <= 1`, `top_k` >= 0; `seed` any integer, negative for a random one |
+| Ranges | `max_tokens` and `max_completion_tokens` at least 1, `thinking_budget_tokens` and `reasoning_budget` -1 or more, `temperature` >= 0, `0 < top_p <= 1`, `0 <= min_p <= 1`, `top_k` >= 0; `seed` any integer, negative for a random one |
 | `messages` | A non-empty list of objects, each with a string `role` |
 | `tools`, `chat_template_kwargs` | A list, an object |
 | `stop` | A string or a list of strings |

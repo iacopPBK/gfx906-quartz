@@ -41,7 +41,7 @@ class Dialect:
         """Control pieces to keep for parsing, or a bool for all or none."""
         return self.special_pieces
 
-    def left_thinking(self, text, think_open):
+    def left_thinking(self, text, think_open, complete=True):
         """The control token to add when the model ended its turn inside its thinking,
         so that an answer can still come. None when the turn is whole."""
         return None
@@ -107,12 +107,12 @@ class Qwen(Dialect):
             quoted, i = i, text.find(cls.THINK_END, i + 1)
         return i, quoted
 
-    def left_thinking(self, text, think_open):
+    def left_thinking(self, text, think_open, complete=True):
         if not think_open:
             return None
         close, quoted = self.find_close(text)
-        # words after a quoted tag can be the answer: _QwenStream.close sends them
-        if close >= 0 or (quoted >= 0 and text[quoted + len(self.THINK_END):].strip()):
+        # words after a quoted tag can be the answer when the turn ended on its own
+        if close >= 0 or (complete and quoted >= 0 and text[quoted + len(self.THINK_END):].strip()):
             return None
         return "</think>"
 
@@ -424,7 +424,7 @@ class Mistral(Dialect):
     def output_specials(self, think_open, tools):
         return self._reason_tags | self._tool_tags if tools else self._reason_tags
 
-    def left_thinking(self, text, think_open):
+    def left_thinking(self, text, think_open, complete=True):
         opened, closed = (text.rfind(self.mark + tag) for tag in ("[THINK]", "[/THINK]"))
         return "[/THINK]" if opened > closed else None
 

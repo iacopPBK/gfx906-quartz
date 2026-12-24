@@ -34,6 +34,7 @@ stay bit-equal to each other. A build rather than a switch so the f16 build's ke
 | `--temp` | `1.0` (Inkling: `0.6`) | Default temperature; 0 is greedy |
 | `--top-k`, `--top-p`, `--min-p` | `20`, `0.95` (Inkling: `1.0`), `0` | Default sampling; top-k 1..64 |
 | `--reasoning-effort` | `medium` | Default reasoning effort: `max`, `xhigh`, `high`, `medium`, `low`, `none` (thinking off: the answer opens directly; NemoChonk: `low`), or `template` for the template's own default |
+| `--thinking-budget`, `--reasoning-budget` | `-1` | Default max thinking tokens before closing thinking and continuing the answer (`-1` disables; overridable per request with `thinking_budget_tokens` or `reasoning_budget`) |
 | `--progress` | `0` | Log decode progress every N seconds |
 
 ## Environment
