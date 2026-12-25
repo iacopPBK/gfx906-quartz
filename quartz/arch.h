@@ -100,6 +100,7 @@ struct qz_ctx {
     virtual bool batchable(const qz_req &) const { return false; }
     virtual void decode_batch(qz_req * const *, int) {}
     virtual int    vision_attach(const char *) { return -1; }
+    virtual int    lora_attach(const char *, float) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     // a cached image, without waiting for the running request; -1 when it has to be encoded
     virtual int    image_find(const void *, size_t, int *, int *) { return -1; }
@@ -121,6 +122,7 @@ qz_ctx * qz_qwen35_create(const char * path, const qz_create_opts & o);
 qz_ctx * qz_qwen4_create(const char * path, const qz_create_opts & o);
 qz_ctx * qz_inkling2_create(const char * path, const qz_create_opts & o);
 qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o);
+qz_ctx * qz_nemochonk_create(const char * path, const qz_create_opts & o);
 
 struct qz_gguf;
 bool qz_qwen4_check_drafter(const qz_gguf & target, const char * drafter);
