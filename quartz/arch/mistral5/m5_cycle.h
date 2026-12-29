@@ -217,6 +217,9 @@ struct cycle_grid {
 
     template<int Hop>
     __device__ __forceinline__ void send_flag(int slot_idx, bool heads = false) const {
+        // Once this card has given up on an exchange, stop advancing the peer's flags
+        // so the peer cannot read overwritten inbox slots from later layers.
+        if (__hip_atomic_load(&a.control[0].result.error[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
         const auto f = make_flags<Hop>(heads);
         __threadfence_system();
         qz_xflag_release(a.rank, peer_k(a.rank, Hop), f.peer, ticket, slot_idx);
@@ -1023,9 +1026,12 @@ struct cycle_grid {
         } else cycle_warm_code((bx - xblocks)*CYCLE_THREADS + tx);
         bar(phase::mqa);
         // The lower rank holds the lower positions. One workgroup merges each row.
-        if (bx < T) {
+        // Skip the merge if any exchange wait timed out: the inbox may hold stale
+        // floats from an earlier step, which would become out-of-bounds KV indices.
+        if (bx < T && !__hip_atomic_load(&a.control[0].result.error[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
             const float * peer = path.mine->slot[s].data + offset + bx * (2 * INDEX_K);
             cycle_index_merge<(Hop*2 < QZ_NC)>(p.scores + bx*n, selection(bx), peer, reinterpret_cast<const int *>(peer + INDEX_K),
+                                               n, a.control[0].result.error,
                                                (a.rank & Hop) != 0, reinterpret_cast<unsigned *>(scratch()), tx);
         }
         bar(phase::mqa);
@@ -1655,6 +1661,7 @@ struct cycle_grid {
         else path.peer->head = best[0];
         if constexpr (T == 2) path.peer->second_head = best[1];
         signal<Hop>(0);
+        if (__hip_atomic_load(&a.control[0].result.error[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
         for (int t = 0; t < T; ++t) {
             const auto other = t ? path.mine->second_head : (draft ? path.mine->draft_head : path.mine->head);
             qz_xfold(best[t].score, best[t].id, other.score, other.id);
@@ -1749,6 +1756,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         if (k.cycle_blocks > cycle_profile::max_grid) throw std::runtime_error("cycle profiling grid too large");
 #endif
     }
+    decode_watchdog::guard wd_guard(e.watchdog);
     e.resident_boundary(false);
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
@@ -1764,8 +1772,12 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         auto & k = e.card[c];
         k.on();
         ref_check(hipMemcpy(out+c, &k.control->result, sizeof(cycle_result), hipMemcpyDeviceToHost), "cycle result");
-        if (out[c].error[1]) throw std::runtime_error("cycle exchange timeout on rank " + std::to_string(c) +
-            " at ticket " + std::to_string(unsigned(out[c].error[3])));
+        if (out[c].error[1]) {
+            fprintf(stderr, "mistral5: cycle exchange error on rank %d (code %d, ticket/n %u, seen %u)\n",
+                    c, out[c].error[2], unsigned(out[c].error[3]), unsigned(out[c].error[4]));
+            fflush(stderr);
+            exit(1);
+        }
         if (out[c].barriers >= BARRIER_STRIDE || out[c].ticket != e.link.ticket+expected)
             throw std::runtime_error("unexpected cycle barrier or exchange count");
 #ifdef QZ_M5_CYCLE_PROFILE
