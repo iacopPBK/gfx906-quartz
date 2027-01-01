@@ -243,6 +243,26 @@ themselves, and from their templates in the GGUF:
   `plain`, `dflash2-fused` / `dflash2-serial`). Without `--drafter`, Qwen4 runs its
   own MTP rounds unless `QZ_QWEN4_MTP=0` (`mtp`, else `plain`).
 
+## Reasoning memory
+
+Many clients (Open WebUI, Home Assistant, chat bots) send the history back without the
+`reasoning_content` of earlier answers. Two things follow. A template that keeps earlier
+reasoning in the prompt (Qwen's `preserve_thinking`) has nothing to keep, so the model
+no longer sees why it made a tool call. And the prompt stops matching the stored
+sequence at that turn, so everything after it is prefilled again.
+
+The server remembers the reasoning of the answers it gave and puts it back on an
+assistant turn that arrives without any:
+
+- An answer is found by its tool-call ids, else by its text together with the message
+  it answered.
+- A turn that carries `reasoning_content` or `reasoning` is left alone.
+- `"preserve_thinking": false` in the request or in `chat_template_kwargs` skips it for
+  that request; `QZ_KEEP_REASONING=0` turns it off.
+- In memory only: the newest 8192 answers, gone at restart. Answers that failed or
+  whose client left are not remembered.
+- The log line `reasoning restored on N assistant turn(s)` reports each use.
+
 ## Chat template
 
 The template stored in the target GGUF, run with jinja2. Hugging Face
