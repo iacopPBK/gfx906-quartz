@@ -19,6 +19,22 @@ the cards and in the host prefix store, and a longer context in the same VRAM. P
 also rounds Q to int8 for `v_dot4`. Greedy output differs from the f16 build; the decode paths
 stay bit-equal to each other. A build rather than a switch so the f16 build's kernels carry no Q8 code.
 
+`make q41` builds Qwen4 for a hybrid GGUF into `build/q41` (two cards), started with
+`--lib build/q41/libquartz.so`: the routed experts and the engram table
+(`per_layer_token_embd`) stay Q4_1, every other tensor is Q8_0 as in the stock file. The file
+is 36.6 GB, which leaves two 32 GB cards room for a long context and the image encoder
+beside the weights. `scripts/qwen4_q41/convert.py SRC.gguf DST.gguf` makes the
+file from a Q4_1 GGUF (the Q4_1 tensors byte for byte, the rest requantized to Q8_0). The
+build is compile-time: it does not load the Q8_0 file, and the default build does not load
+the hybrid. Two cards only. Its settings:
+
+| Variable | Default | Effect |
+|:---|:---|:---|
+| `QZ_PLE_VRAM0`, `QZ_PLE_VRAM1` | `8`, `8` | Engram heads (0.8 GB each, 16 in all) kept in each card's VRAM; the rest sit in pinned host memory and are read over PCIe. `6` and `4` frees 4.8 GB of VRAM for 4.8 GB of host memory |
+| `QZ_Q41_V8` | `0` | `1`: prompt lookup verifies up to 8 rows a round through the graph verifier's Q4_1 kernels (4 without it) |
+
+Greedy output differs from the Q8_0 build's, as any other quantization's does.
+
 ## Server
 
 | Flag | Default | Effect |

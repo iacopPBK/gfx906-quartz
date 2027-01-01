@@ -22,6 +22,7 @@
 constexpr int32_t QZ_SLICE_ZERO = -1;
 struct qz_slice {
     std::vector<int32_t> rows, cols;
+    int64_t r0 = 0, rn = 0;        // rn > 0: rows [r0, r0 + rn) (Q4_1 only), rows must be empty
 };
 
 
@@ -30,16 +31,17 @@ struct qz_dev_tensor {
     enum ggml_type type = GGML_TYPE_F32;
     int64_t ne0 = 0, ne1 = 1;      // [K, N]
     void * vals = nullptr;         // Q8_0 values plane, otherwise the raw bytes
-    int64_t vstride = 0;           // Q8_0 values row stride in bytes, 0 means ne0
+    int64_t vstride = 0;           // Q8_0 values row stride in bytes, 0 means ne0 (Q4_1: ne0 / 2)
     bool shared = false;           // not loaded; vals/scal point at another owner's copy
     bool host = false;             // in pinned host memory, read by every GPU over PCIe
     bool bf16 = false;             // F32 tensor stored as exact uint16_t BF16 (zero low 16 bits)
-    void * scal = nullptr;         // Q8_0 scale plane
+    void * scal = nullptr;         // Q8_0 scale plane; Q4_1: (d, m) f16 pairs per block of 32
     int64_t src_ne0 = 0, src_ne1 = 1;   // file dims, they differ from ne0/ne1 when sliced
     int64_t ne[GGML_MAX_DIMS] = {0, 1, 1, 1};   // file dims in ggml order, ne[0] fastest
     qz_slice slice;                // this card's TP2 slice, empty means whole tensor
     int64_t bytes() const {
         if (type == GGML_TYPE_Q8_0) return (vstride ? vstride : ne0) * ne1 + ne0 / 16 * ne1;
+        if (type == GGML_TYPE_Q4_1) return (vstride ? vstride : ne0 / 2) * ne1 + ne0 / 8 * ne1;
         if (type == GGML_TYPE_F32 && bf16) return ne0 * ne1 * 2;
         const double bs = (double) ggml_type_size(type) / ggml_blck_size(type);
         return (int64_t)((double) ne0 * ne1 * bs);

@@ -2525,7 +2525,11 @@ __device__ __forceinline__ void p4_moe_body(const int4 tl, int bx,
     constexpr int NT = NTT, RG = 256 / NT, RR = 64 / RG, NH = BN / NT;
     constexpr int NXF = BN * 4 >= 256 ? BN * 4 / 256 : 1;
     __shared__ union {
+#if defined(QZ_Q41)
+        struct { pf_u32x4 wlo[64][4], whi[64][4]; unsigned short wd[4][64], wm[4][64]; pf_xrow x[BN]; float xd[BN][4]; } g;
+#else
         struct { pf_u32x4 wlo[64][4], whi[64][4]; unsigned short wd[4][64]; pf_xrow x[BN]; float xd[BN][4]; } g;
+#endif
         struct { float a[32][BN + 1]; float u[BN * 32]; } f;
         float e[BN][68];   // coalesced epilogue transpose (64 cols + 4 pad)
     } sm;
@@ -2539,8 +2543,14 @@ __device__ __forceinline__ void p4_moe_body(const int4 tl, int bx,
     } else {
         wrow = (unsigned) min(row0 + t / 4, N - 1);
     }
+#if defined(QZ_Q41)
+    // Q4_1: 16 nibble bytes and one (d, m) pair a block (qwen4_q41.h)
+    const char * wp = W + (eoff + wrow) * ldw + (t % 4) * 16;
+    const unsigned int * wsp = (const unsigned int *) sw + (eoff + wrow) * nkb + t % 4;
+#else
     const char * wp = W + (eoff + wrow) * ldw + (t % 4) * 32;
     const __half * wsp = sw + (eoff + wrow) * nkb + t % 4;
+#endif
     unsigned xo[NXF], xsc[NXF];
     bool xok[NXF];
     #pragma unroll
@@ -2555,12 +2565,21 @@ __device__ __forceinline__ void p4_moe_body(const int4 tl, int bx,
     }
     float acc[RR][NH] = {};
     pf_u32x4 pwlo, pwhi, pxlo[NXF], pxhi[NXF];
+#if defined(QZ_Q41)
+    unsigned int pwd;
+#else
     unsigned short pwd;
+#endif
     float pxd[NXF];
     auto prefetch = [&](int sb0) {
+#if defined(QZ_Q41)
+        pwlo = *(const pf_u32x4 *) (wp + (size_t) sb0 * 16);   // raw nibbles; unpacked in store()
+        pwd = wsp[sb0];
+#else
         const pf_u32x4 * ws = (const pf_u32x4 *) (wp + (size_t) sb0 * 32);
         pwlo = ws[0]; pwhi = ws[1];
         pwd = ((const unsigned short *) wsp)[sb0];
+#endif
         const unsigned grp = (unsigned) (sb0 / 4) * (unsigned) Mp;
         #pragma unroll
         for (int i = 0; i < NXF; i++) {
@@ -2572,7 +2591,18 @@ __device__ __forceinline__ void p4_moe_body(const int4 tl, int bx,
     };
     auto store = [&]() {
         const int ks = (t % 4) ^ ((t / 4 / RR) & 3);
+#if defined(QZ_Q41)
+        {
+            const pf_u32x4 q = pwlo;
+            pf_u32x4 lo, hi;
+            lo.x = q.x & 0x0F0F0F0Fu; lo.y = q.y & 0x0F0F0F0Fu; lo.z = (q.x >> 4) & 0x0F0F0F0Fu; lo.w = (q.y >> 4) & 0x0F0F0F0Fu;
+            hi.x = q.z & 0x0F0F0F0Fu; hi.y = q.w & 0x0F0F0F0Fu; hi.z = (q.z >> 4) & 0x0F0F0F0Fu; hi.w = (q.w >> 4) & 0x0F0F0F0Fu;
+            sm.g.wlo[t / 4][ks] = lo; sm.g.whi[t / 4][ks] = hi;
+            sm.g.wd[t % 4][t / 4] = (unsigned short) (pwd & 0xffffu); sm.g.wm[t % 4][t / 4] = (unsigned short) (pwd >> 16);
+        }
+#else
         sm.g.wlo[t / 4][ks] = pwlo; sm.g.whi[t / 4][ks] = pwhi; sm.g.wd[t % 4][t / 4] = pwd;
+#endif
         #pragma unroll
         for (int i = 0; i < NXF; i++) {
             if (!xok[i]) continue;
@@ -2598,16 +2628,33 @@ __device__ __forceinline__ void p4_moe_body(const int4 tl, int bx,
                 xq[n][4] = q1.x; xq[n][5] = q1.y; xq[n][6] = q1.z; xq[n][7] = q1.w;
                 dx[n] = sm.g.xd[tx + NT * n][kk];
             }
+#if defined(QZ_Q41)
+            float xm[NH];   // the activation block's scale * code sum, for the min term
+            #pragma unroll
+            for (int n = 0; n < NH; n++) {
+                int s8 = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) s8 = __builtin_amdgcn_sdot4(xq[n][i], 0x01010101, s8, false);
+                xm[n] = (float) s8 * dx[n];
+            }
+#endif
             const int kw = kk ^ (ty & 3);
             pf_u32x4 wlo = sm.g.wlo[rb][kw], whi = sm.g.whi[rb][kw];
             if constexpr (RR == 8) {
                 const pf_u32x4 dh4 = *(const pf_u32x4 *) &sm.g.wd[kk][rb];
+#if defined(QZ_Q41)
+                const pf_u32x4 mh4 = *(const pf_u32x4 *) &sm.g.wm[kk][rb];
+#endif
                 #pragma unroll
                 for (int r = 0; r < 8; r++) {
                     const pf_u32x4 lo = wlo, hi = whi;
                     if (r + 1 < 8) { wlo = sm.g.wlo[rb + r + 1][kw]; whi = sm.g.whi[rb + r + 1][kw]; }
                     const unsigned dw32 = r < 2 ? dh4.x : r < 4 ? dh4.y : r < 6 ? dh4.z : dh4.w;
                     const float d = __half2float(__ushort_as_half((unsigned short) ((r & 1) ? dw32 >> 16 : dw32 & 0xffffu)));
+#if defined(QZ_Q41)
+                    const unsigned mw32 = r < 2 ? mh4.x : r < 4 ? mh4.y : r < 6 ? mh4.z : mh4.w;
+                    const float mm = __half2float(__ushort_as_half((unsigned short) ((r & 1) ? mw32 >> 16 : mw32 & 0xffffu)));
+#endif
                     #pragma unroll
                     for (int n = 0; n < NH; n++) {
                         int isum = 0;
@@ -2619,17 +2666,28 @@ __device__ __forceinline__ void p4_moe_body(const int4 tl, int bx,
                         isum = __builtin_amdgcn_sdot4(xq[n][5], (int) hi.y, isum, false);
                         isum = __builtin_amdgcn_sdot4(xq[n][6], (int) hi.z, isum, false);
                         isum = __builtin_amdgcn_sdot4(xq[n][7], (int) hi.w, isum, false);
+#if defined(QZ_Q41)
+                        acc[r][n] = __builtin_fmaf(mm, xm[n], __builtin_fmaf((float) isum, dx[n] * d, acc[r][n]));
+#else
                         acc[r][n] = __builtin_fmaf((float) isum, dx[n] * d, acc[r][n]);
+#endif
                     }
                 }
             } else {
                 const uint2 dh2 = *(const uint2 *) &sm.g.wd[kk][rb];
+#if defined(QZ_Q41)
+                const uint2 mh2 = *(const uint2 *) &sm.g.wm[kk][rb];
+#endif
                 #pragma unroll
                 for (int r = 0; r < RR; r++) {
                     const pf_u32x4 lo = wlo, hi = whi;
                     if (r + 1 < RR) { wlo = sm.g.wlo[rb + r + 1][kw]; whi = sm.g.whi[rb + r + 1][kw]; }
                     const unsigned dw32 = r < 2 ? dh2.x : dh2.y;
                     const float d = __half2float(__ushort_as_half((unsigned short) ((r & 1) ? dw32 >> 16 : dw32 & 0xffffu)));
+#if defined(QZ_Q41)
+                    const unsigned mw32 = r < 2 ? mh2.x : mh2.y;
+                    const float mm = __half2float(__ushort_as_half((unsigned short) ((r & 1) ? mw32 >> 16 : mw32 & 0xffffu)));
+#endif
                     #pragma unroll
                     for (int n = 0; n < NH; n++) {
                         int isum = 0;
@@ -2641,7 +2699,11 @@ __device__ __forceinline__ void p4_moe_body(const int4 tl, int bx,
                         isum = __builtin_amdgcn_sdot4(xq[n][5], (int) hi.y, isum, false);
                         isum = __builtin_amdgcn_sdot4(xq[n][6], (int) hi.z, isum, false);
                         isum = __builtin_amdgcn_sdot4(xq[n][7], (int) hi.w, isum, false);
+#if defined(QZ_Q41)
+                        acc[r][n] = __builtin_fmaf(mm, xm[n], __builtin_fmaf((float) isum, dx[n] * d, acc[r][n]));
+#else
                         acc[r][n] = __builtin_fmaf((float) isum, dx[n] * d, acc[r][n]);
+#endif
                     }
                 }
             }
@@ -2853,9 +2915,13 @@ __global__ void __launch_bounds__(256, BN == 16 ? 3 : 2) k4_moe_gemm(const int4 
         const char * W, const __half * sw, const char * W2, const __half * sw2, int64_t ldw, const int * perm,
         const int8_t * Ag, const float * sag, int Mp, int K, float * C, int ldc, int N, const p4_swo so) {
     if ((int) blockIdx.y >= *ntl) return;
+#if defined(QZ_Q41)
+    {   // Q4_1 experts: the 64-row body at every tile size (the 128-row body reads Q8_0 rows)
+#else
     if constexpr (BN == 64) {
         p4_moe_body_128<GATHER, SWI>(tm[blockIdx.y], blockIdx.x, W, sw, W2, sw2, ldw, perm, Ag, sag, Mp, K, C, ldc, N, so);
     } else {
+#endif
         // NH = 2 for BN >= 32 (NTT = BN/2): halves LDS weight reads (2x ALU-to-LDS ratio!)
         p4_moe_body<BN, GATHER, (BN >= 32 ? BN / 2 : 16), SWI>(tm[blockIdx.y], blockIdx.x, W, sw, W2, sw2, ldw, perm, Ag, sag, Mp, K, C, ldc, N, so);
     }
@@ -3018,6 +3084,24 @@ __global__ void __launch_bounds__(PLE_DIM) k4_ple_gather(const int * rows, const
     const float v = (float) pv[r * ld + t] * __half2float(ps[r * (PLE_DIM / 32) + t / 32]);
     pf_quant_unit(v, h * PLE_DIM + t, row, Mp, Ag, sag, t & 31);
 }
+#if defined(QZ_Q41)
+// QZ_Q41: this card's 8 heads [h0, h0 + 8) of the Q4_1 table slice starting at row r0
+// (qwen4_tp.h), into its columns of the plane; the peer's columns arrive by copy
+// heads [h0, h0 + nh); heads [ha, hb) from the host part (hv / hs, from table row hr0)
+__global__ void __launch_bounds__(PLE_DIM) k41_ple_gather(const int * rows, const int8_t * pv, const __half * ps, int64_t r0,
+                                                          const int8_t * hv, const __half * hs, int64_t hr0, int ha, int hb,
+                                                          int h0, int nh, int8_t * Ag, float * sag, int Mp) {
+    const int row = blockIdx.x / nh, h = h0 + blockIdx.x % nh, t = threadIdx.x;
+    const bool hst = h >= ha && h < hb;
+    const int64_t r = (int64_t) rows[row * PLE_HEADS + h] - (hst ? hr0 : r0);
+    const int b = t >> 5, g = (t >> 4) & 1, j = t & 15;
+    const unsigned char byte = ((const unsigned char *) (hst ? hv : pv))[r * (PLE_DIM / 2) + b * 16 + g * 8 + (j & 7)];
+    float d, m;
+    q41_dm(((const unsigned int *) (hst ? hs : ps))[r * (PLE_DIM / 32) + b], d, m);
+    const float v = d * (float) (j < 8 ? (byte & 15) : (byte >> 4)) + m;
+    pf_quant_unit(v, h * PLE_DIM + t, row, Mp, Ag, sag, t & 31);
+}
+#endif
 // the 4 stream gates of a row and its normed gated value xn (the conv input)
 __global__ void __launch_bounds__(256) k4_ple_gate(const float * R, const float * key, const float * val, const float * pnk,
                                                    const float * pnq, const float * pnc, float eps, float * pg, float * xn) {
@@ -3475,7 +3559,11 @@ struct q4p_engine : q4c_engine {
     template <int BN, int G, int S>
     void moe_l(int c, const int4 * tm, const int * ntl, int ny, const qw & W, const qw * W2, const p4_plane & A, int Mp,
                float * C, int N, const p4_swo & so) {
+#if defined(QZ_Q41)
+        const int nx = S ? P4_FL / 32 : N / 64;
+#else
         const int nx = (BN == 64) ? (S ? P4_FL / 64 : N / 128) : (S ? P4_FL / 32 : N / 64);
+#endif
         k4_moe_gemm<BN, G, S><<<dim3(nx, ny), 256, 0, P[c].st>>>(tm, ntl, (const char *) W.v, W.s,
             W2 ? (const char *) W2->v : nullptr, W2 ? W2->s : nullptr, W.ldv, P[c].PERM, A.q, A.s, Mp, W.K, C, D, N, so);
     }
@@ -4214,13 +4302,38 @@ struct q4p_engine : q4c_engine {
 #endif
         for (int il = lb; il < le; il++) {
             if (il == PLE_LAYER) {
+#if defined(QZ_Q41)
+                // each card's 8 heads of the split table, then its columns pushed into the peer's
+                // plane (planes are grouped by 128 columns: card c's are groups [8c, 8c + 8))
+                // (q41_place: card 0 gathers heads [0, n0), card 1 the rest; a head is one group)
+                static_assert(PLE_DIM == 128);
+                const q41_place_t & pl = q41_place();
+                const int ph0[2] = {0, pl.n0}, pnh[2] = {pl.n0, PLE_HEADS - pl.n0};
+                for (int c = 0; c < 2; c++) {
+                    if (!pnh[c]) continue;
+                    on(c);
+                    k41_ple_gather<<<m * pnh[c], PLE_DIM, 0, P[c].st>>>(P[c].RW, C[c].ple_v, C[c].ple_s, C[c].ple_r0,
+                                                                         C[c].ple_hv, C[c].ple_hs, C[c].ple_hr0, pl.a, pl.b,
+                                                                         ph0[c], pnh[c], P[c].PE.q, P[c].PE.s, Mp);
+                }
+                for (int c = 0; c < 2; c++) {
+                    if (!pnh[c]) continue;
+                    const int d = 1 - c;
+                    const size_t g0 = (size_t) ph0[c] * Mp;   // first group row of card c's columns
+                    const size_t ng = (size_t) pnh[c] * Mp;
+                    QR_CHECK(qz_xcopy(P[d].PE.q + g0 * 128, d, P[d].st, P[c].PE.q + g0 * 128, c, P[c].st, ng * 128));
+                    QR_CHECK(qz_xcopy(P[d].PE.s + g0 * 4, d, P[d].st, P[c].PE.s + g0 * 4, c, P[c].st, ng * 4 * sizeof(float)));
+                }
+#endif
                 for (int lc = 0; lc < Q4_TP; lc++) {
                     const int c = c0 + lc;
                     on(c);
                     p4_card & b = P[c];
                     qr_card & K = C[c];
                     const qr_layer & l = K.ly[il];
+#if !defined(QZ_Q41)
                     k4_ple_gather<<<m * PLE_HEADS, PLE_DIM, 0, b.st>>>(b.RW, K.ple_v, K.ple_s, K.ple_ld, b.PE.q, b.PE.s, Mp);
+#endif
                     gemm(c, b.PE, l.ple_key, b.KEY, HCD, HCD, m, Mp);
                     gemm(c, b.PE, l.ple_value, b.VAL, D, D, m, Mp);
                     k4_ple_gate<<<m, 256, 0, b.st>>>(b.R, b.KEY, b.VAL, l.pnk, l.pnq, l.pnc, hp.eps, b.PG, b.PXN);

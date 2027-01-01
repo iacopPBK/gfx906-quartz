@@ -253,6 +253,13 @@ struct q4c_engine : qr_engine {
             A.ple_hist = K.ple_hist;
             if (need_v) A.ple_pending = alloc<float>((size_t) (verify_rows - 1) * HCD, false);
             A.ple_v = K.ple_v; A.ple_s = K.ple_s; A.ple_ld = K.ple_ld;
+#if defined(QZ_Q41)
+            A.ple_r0 = K.ple_r0;
+            A.ple_hv = K.ple_hv; A.ple_hs = K.ple_hs; A.ple_hr0 = K.ple_hr0;
+            A.ple_h0 = q4_local(c) == 0 ? 0 : q41_place().n0;
+            A.ple_nh = q4_local(c) == 0 ? q41_place().n0 : PLE_HEADS - q41_place().n0;
+            A.ple_ha = q41_place().a; A.ple_hb = q41_place().b;
+#endif
             A.emb_v = K.emb_v; A.emb_s = K.emb_s; A.emb_ld = K.emb_ld;
             A.out_w = K.out_w; A.head_down = K.head_down; A.head_up = K.head_up; A.head_norm = K.head_norm;
             A.nvl = nvl;
@@ -280,6 +287,9 @@ struct q4c_engine : qr_engine {
             A.best_i = alloc<int>(Q.ncu + 1, false);
             A.xin_mine = mailbox<float>((Q4_XV_OFF + 2 * (size_t) (need_v ? std::max(verify_rows, QW_G) : 1) * D) * sizeof(float), c, "qwen4 xin");   // [0, 2 D) one-row kernels, then the verify's
             A.xflag_mine = mailbox<unsigned int>(64, c, "qwen4 xflag");
+#if defined(QZ_Q41)
+            A.ple_mine = mailbox<float>((size_t) Q41_PLE_ROWS * PLE_HEADS * PLE_DIM * sizeof(float), c, "qwen4 ple");
+#endif
 #if Q4_TP == 4
             A.xin_mine2 = mailbox<float>((Q4_XV_OFF + 2 * (size_t) (need_v ? std::max(verify_rows, QW_G) : 1) * D) * sizeof(float), c, "qwen4 xin2");
             A.xflag_mine2 = mailbox<unsigned int>(64, c, "qwen4 xflag2");
@@ -349,7 +359,14 @@ struct q4c_engine : qr_engine {
                 Q.verify = alloc<q4c_args>(verify_rows, false);
                 Q.batch_d = alloc<q4c_batch>(1, false);
                 Q.out_drafts = alloc<int>(std::max(verify_rows, use_mtp ? 2 * Q4_MTP_TMAX : 0), false);
+#if defined(QZ_Q41)
+                // Q4_1 experts: the graph verifier (its Q4_1 MoE and engram kernels) only with
+                // QZ_Q41_V8=1 until it is checked on the cards (QZ_Q4_MSCHK); without it rounds
+                // of up to 4 rows run the megakernel (q4_verify) and nothing runs 8
+                if (use_verify && qz_env_int("QZ_Q41_V8", 0)) {
+#else
                 if (use_verify) {
+#endif
                     Q.v8_ws = alloc<q4_v8_ws>(1, true);
                     QR_CHECK(hipHostMalloc(&Q.v8_meta_h, sizeof(q4_v8_meta), hipHostMallocDefault));
                     QR_CHECK(hipHostMalloc(&Q.v8_best_h, V8_T * sizeof(int), hipHostMallocDefault));
@@ -397,6 +414,9 @@ struct q4c_engine : qr_engine {
         for (int c = 0; c < QZ_NC; c++) {
             Y[c].h.xin_px = Y[q4_peer(c)].h.xin_mine;
             Y[c].h.xflag_px = Y[q4_peer(c)].h.xflag_mine;
+#if defined(QZ_Q41)
+            Y[c].h.ple_px = Y[q4_peer(c)].h.ple_mine;
+#endif
 #if Q4_TP == 4
             Y[c].h.xin_px2 = Y[c ^ 2].h.xin_mine2;
             Y[c].h.xflag_px2 = Y[c ^ 2].h.xflag_mine2;
@@ -419,6 +439,9 @@ struct q4c_engine : qr_engine {
             for (int t = 1; t < verify_rows; ++t) {
                 Q.rows[t].xin_px = Q.h.xin_px;
                 Q.rows[t].xflag_px = Q.h.xflag_px;
+#if defined(QZ_Q41)
+                Q.rows[t].ple_px = Q.h.ple_px;
+#endif
 #if Q4_TP == 4
                 Q.rows[t].xin_px2 = Q.h.xin_px2;
                 Q.rows[t].xflag_px2 = Q.h.xflag_px2;

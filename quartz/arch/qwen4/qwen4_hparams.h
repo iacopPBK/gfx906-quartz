@@ -27,7 +27,18 @@ constexpr int P4_M = 4096;                // maximum rows per prefill chunk
 constexpr int PLE_LAYER = 1, PLE_DIM = 128, NGRAM = 3, PLE_HPN = 8;
 constexpr int PLE_HEADS = (NGRAM - 1) * PLE_HPN;     // 16 table heads: n = 2, 3 x 8
 constexpr int64_t PLE_ROWS = 160003584;              // the table, padded by the converter
+constexpr int64_t Q41_PLE_SPLIT = 80000960;          // QZ_Q41: head 8's first row, card 1's slice start
 constexpr int VOCAB = 248320;
+
+#if defined(QZ_Q41)
+// Where the engram table's 16 heads live (QZ_Q41): heads [0, a) in card 0's VRAM, [a, b) in
+// pinned host memory (both cards read them over PCIe), [b, 16) in card 1's VRAM. Card 0
+// gathers heads [0, n0) of a row and card 1 the rest, each into both cards' mailboxes.
+// QZ_PLE_VRAM0 / QZ_PLE_VRAM1: the heads in each card's VRAM (8 and 8: all in VRAM, 6.4 GB a
+// card; 0.8 GB a head). off[h]: head h's first table row, off[16] the table's end.
+struct q41_place_t { int a = PLE_HPN, b = PLE_HPN, n0 = PLE_HPN; int64_t off[PLE_HEADS + 1] = {}; };
+inline q41_place_t & q41_place() { static q41_place_t p; return p; }
+#endif
 
 inline bool is_attn(int il) { return il == MTP || (il + 1) % ATT_EVERY == 0; }
 
@@ -125,6 +136,33 @@ static inline bool parse(const qz_gguf & g, hparams & h) {
             h.ple_vocab[i] = (uint32_t) voc[i];
         }
     }
+#if defined(QZ_Q41)
+    // the VRAM split of the table: heads 0..7 below Q41_PLE_SPLIT (card 0), 8..15 from it (card 1)
+    if (ok && (h.ple_off[PLE_HEADS / 2] != Q41_PLE_SPLIT || h.ple_off[PLE_HEADS / 2 - 1] + h.ple_vocab[PLE_HEADS / 2 - 1] > Q41_PLE_SPLIT)) {
+        fprintf(stderr, "qwen4: Q4_1 build: PLE head %d starts at row %u, the table split expects %" PRId64 "\n",
+                PLE_HEADS / 2, h.ple_off[PLE_HEADS / 2], Q41_PLE_SPLIT);
+        ok = false;
+    }
+    if (ok) {
+        q41_place_t & pl = q41_place();
+        for (int i = 0; i < PLE_HEADS; i++) {
+            pl.off[i] = h.ple_off[i];
+            if (i && h.ple_off[i] < h.ple_off[i - 1] + h.ple_vocab[i - 1]) {
+                fprintf(stderr, "qwen4: Q4_1 build: PLE head %d overlaps head %d\n", i, i - 1);
+                ok = false;
+            }
+        }
+        pl.off[PLE_HEADS] = PLE_ROWS;
+        const int v0 = qz_env_int("QZ_PLE_VRAM0", PLE_HPN), v1 = qz_env_int("QZ_PLE_VRAM1", PLE_HPN);
+        if (v0 < 0 || v1 < 0 || v0 + v1 > PLE_HEADS) {
+            fprintf(stderr, "qwen4: QZ_PLE_VRAM0 + QZ_PLE_VRAM1 must be 0..%d heads (got %d and %d)\n", PLE_HEADS, v0, v1);
+            ok = false;
+        } else {
+            pl.a = v0; pl.b = PLE_HEADS - v1;
+            pl.n0 = std::min(std::max((int) PLE_HPN, pl.a), pl.b);
+        }
+    }
+#endif
     h.ple_eos = (int32_t) g.u32(K("ple.eos_token_id").c_str(), (uint32_t) -1);
     h.ple_img = (int32_t) g.u32(K("ple.image_token_id").c_str(), (uint32_t) h.ple_eos);
     if (h.ple_eos < 0) { fprintf(stderr, "qwen4: missing qwen4exp.ple.eos_token_id\n"); ok = false; }
@@ -152,12 +190,17 @@ static inline bool check_tensors(const qz_gguf & g) {
         snprintf(nm, sizeof(nm), "blk.%d.%s", il, suf); t(nm, dims, ty);
     };
     const ggml_type Q = GGML_TYPE_Q8_0, F = GGML_TYPE_F32, BF = GGML_TYPE_BF16, H = GGML_TYPE_F16;
+#if defined(QZ_Q41)
+    const ggml_type QE = GGML_TYPE_Q4_1;   // the routed experts and the engram table (scripts/qwen4_q41)
+#else
+    const ggml_type QE = Q;
+#endif
     t("token_embd.weight", {D, VOCAB}, Q);
     t("output.weight", {D, VOCAB}, Q);
     t("output_hc_norm.weight", {HCD}, F);
     t("output_hc_down.weight", {HCD, HCR}, Q);
     t("output_hc_up.weight", {HCR, HCD}, Q);
-    t("per_layer_token_embd.weight", {PLE_DIM, PLE_ROWS}, Q);
+    t("per_layer_token_embd.weight", {PLE_DIM, PLE_ROWS}, QE);
     for (int il = 0; il < NLA; il++) {
         for (const char * br : {"attn", "ffn"}) {   // the two GatedResidual instances
             char s[64];
@@ -167,9 +210,9 @@ static inline bool check_tensors(const qz_gguf & g) {
         }
         b(il, "ffn_gate_inp.weight", {D, NE}, F);
         b(il, "ffn_gate_inp_shexp.weight", {D}, F);
-        b(il, "ffn_gate_exps.weight", {D, FFE, NE}, Q);
-        b(il, "ffn_up_exps.weight", {D, FFE, NE}, Q);
-        b(il, "ffn_down_exps.weight", {FFE, D, NE}, Q);
+        b(il, "ffn_gate_exps.weight", {D, FFE, NE}, QE);
+        b(il, "ffn_up_exps.weight", {D, FFE, NE}, QE);
+        b(il, "ffn_down_exps.weight", {FFE, D, NE}, QE);
         b(il, "ffn_gate_shexp.weight", {D, FFS}, Q);
         b(il, "ffn_up_shexp.weight", {D, FFS}, Q);
         b(il, "ffn_down_shexp.weight", {FFS, D}, Q);

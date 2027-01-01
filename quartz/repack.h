@@ -13,6 +13,24 @@ static inline void qz_repack_q8_block(const uint8_t * block, uint32_t * vals, ui
 
 // unpacks one row of K values from raw Q8_0 blocks, each a f16 scale followed by
 // 32 int8, into K/4 little-endian value dwords and K/16 scale bytes. K % 32 == 0.
+// Q4_1 (ggml: per block of 32, f16 d, f16 m, 16 bytes: byte j = v[j] | v[j + 16] << 4)
+// into the nibble plane, 16 bytes per block in two groups of 16 values: byte j of group g
+// holds v[16g + j] | v[16g + j + 8] << 4, so a lane's 8 bytes unpack with a mask and a
+// shift into its 16 values in order (lo nibbles of words 0, 1 then hi nibbles of 0, 1);
+// the (d, m) pairs into the scale plane, 4 bytes per block.
+static inline void qz_repack_row_q41(const uint8_t * raw_row, int K, uint8_t * vals, uint16_t * dm) {
+    const int nblk = K / 32;
+    for (int b = 0; b < nblk; b++) {
+        const uint8_t * blk = raw_row + b * 20;
+        memcpy(&dm[b * 2], blk, 4);
+        uint8_t v[32];
+        for (int j = 0; j < 16; j++) { v[j] = blk[4 + j] & 15; v[j + 16] = blk[4 + j] >> 4; }
+        uint8_t * o = vals + b * 16;
+        for (int g = 0; g < 2; g++)
+            for (int j = 0; j < 8; j++) o[g * 8 + j] = (uint8_t) (v[16 * g + j] | (v[16 * g + j + 8] << 4));
+    }
+}
+
 static inline void qz_repack_row_q8(const uint8_t * raw_row, int K,
                                     uint32_t * vals, uint16_t * scales) {
     const int nblk = K / 32;

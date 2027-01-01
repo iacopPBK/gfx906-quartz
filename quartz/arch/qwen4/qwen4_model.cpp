@@ -26,6 +26,7 @@ namespace q40 {
 #include "qwen4_preflight.h"
 #include "qwen4_ple.h"
 #include "qwen4_ref_kernels.h"
+#include "qwen4_q41.h"
 #include "qwen4_qsa.h"
 #include "qwen4_ref.h"
 #include "qwen4_dflash2_cache.h"
@@ -221,7 +222,7 @@ static bool test_load(const char * model, const qz_gguf & g, const q40_plan & p)
     if (ok) fprintf(stderr, "qwen4: weights loaded across %d cards in %.1f s\n", QZ_NC, L[0].load_seconds);
     for (int c = 0; c < QZ_NC && ok; c++) {
         for (const char * h : {"token_embd.weight", "per_layer_token_embd.weight"})
-            if (c > 0 && !qz_host_share(L[c], L[0], h)) { fprintf(stderr, "qwen4: card %d: no host copy of %s\n", c, h); ok = false; }
+            if (c > 0 && q40_host_tensor(h) && !qz_host_share(L[c], L[0], h)) { fprintf(stderr, "qwen4: card %d: no host copy of %s\n", c, h); ok = false; }
         fprintf(stderr, "qwen4: card %d used %.2f GB of VRAM, the ledger says %.2f GB\n", c,
                 ((double) L[c].free_before - (double) L[c].free_after) / 1e9, p.w[c] / 1e9);
     }
@@ -379,7 +380,12 @@ public:
     }
 
     static int pl_max_t_cfg() {
+#if defined(QZ_Q41)
+        // Q4_1 experts: 8 rows need the graph verifier (QZ_Q41_V8=1), else the megakernel's 4
+        const int cap = qz_env_int("QZ_Q41_V8", 0) ? Q4_TMAX : 4;
+#else
         const int cap = Q4_TP == 4 ? 4 : Q4_TMAX;   // 4-way: q4_verify's rounds (no graph verifier), T <= 4
+#endif
         if (const char * ev = getenv("QZ_QWEN4_PL")) {
             const int v = atoi(ev);
             if (v <= 0) return 0;

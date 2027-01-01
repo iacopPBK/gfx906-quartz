@@ -97,6 +97,9 @@ struct q40_plan {
 inline void q40_hooks(qz_loader & L, int c) {
     L.slice = q40_tp_slice;
     if (c == 0) L.host = q40_host_tensor;
+#if defined(QZ_Q41)
+    if (c == Q41_HOST_CARD) L.host = [](const char * name) { return strcmp(name, "per_layer_token_embd.weight") == 0; };
+#endif
     L.skip = [c](const char * name) { return q40_skip_tensor(c, name); };
 }
 
@@ -109,6 +112,17 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p, const double * 
         p.w[c] = (double) L.need_bytes + (draft_bytes ? draft_bytes[c] : 0);
         if (c == 0) p.host = (double) L.host_bytes + draft_host;
     }
+#if defined(QZ_Q41)
+    {
+        const q41_place_t & pl = q41_place();
+        qz_loader LH;
+        q40_hooks(LH, Q41_HOST_CARD);
+        if (!LH.plan(g, Q41_HOST_CARD)) return false;
+        p.host += (double) LH.host_bytes;
+        fprintf(stderr, "qwen4: engram table: %d heads in card 0's VRAM, %d in card 1's, %d in pinned host memory (%.2f GB); card 0 reads %d a row\n",
+                pl.a, PLE_HEADS - pl.b, pl.b - pl.a, (double) LH.host_bytes / 1e9, pl.n0);
+    }
+#endif
     if (q40_prefix_enabled()) {
         p.snapshots = Q40_PREFIX_SLOTS * QZ_NC *
             (q40_state_bytes() + (q40_mtp_enabled() ? HCD * sizeof(float) : 0));
