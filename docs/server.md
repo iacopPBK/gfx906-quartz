@@ -191,6 +191,8 @@ server log, not a dropped connection.
 ## Responses
 
 - Reasoning comes back in `reasoning_content`, separate from `content`.
+- A Qwen tool call made before the reasoning was closed ends the reasoning there and is
+  parsed as a call; a tag only mentioned, or a call quoted as code, stays reasoning.
 - Tool calls are parsed from the output into `tool_calls` when the request has
   `tools`, with `finish_reason: "tool_calls"` when the model stopped on its own;
   without `tools` the call text stays in `content`, on both models. An answer cut

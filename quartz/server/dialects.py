@@ -231,8 +231,20 @@ class _QwenStream:
             self.buf = self.buf[len(d.THINK):]
         while True:
             i = self.buf.find(d.THINK_END)
+            j = self.buf.find(d.CALL) if self.tools and self.quoted < 0 else -1   # after a quoted </think>, close() decides
+            if j >= 0 and (i < 0 or j < i):
+                # A call made without closing the reasoning: the reasoning ends at the call
+                # (a mention of the tag, or a call quoted as code, stays reasoning).
+                if d._OPEN.match(self.buf, j) and not d.in_code(self.sent + self.buf[:j]):
+                    self.ok = self._out(j)
+                    self.think, self.sent = False, ""
+                    return True
+                if "<function=".startswith(self.buf[j + len(d.CALL):].lstrip()):   # too short to tell
+                    self.ok = self._out(j)
+                    return False
             if i < 0:
-                self.ok = self._out(len(self.buf) - _held(self.buf, (d.THINK, d.THINK_END, d.BUDGET_END)))
+                tags = (d.THINK, d.THINK_END, d.BUDGET_END) + ((d.CALL,) if self.tools else ())
+                self.ok = self._out(len(self.buf) - _held(self.buf, tags))
                 return False
             forced = i > 0 and self.buf.startswith(d.BUDGET_END, i - 1)
             self.ok = self._out(i - 1 if forced else i)
