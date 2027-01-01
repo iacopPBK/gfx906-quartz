@@ -4,8 +4,10 @@ Run: python3 quartz/server/quartz_server.py --model <target.gguf> [--drafter <dr
 import argparse
 import base64
 import codecs
+import collections
 import ctypes
 import functools
+import hashlib
 import hmac
 import json
 import re
@@ -1551,6 +1553,66 @@ def model_id(eng):
     return "quartz-" + (slug or eng.arch)
 
 
+class ReasoningMemory:
+    """The reasoning of the answers this server gave, for clients that send the history back
+    without it (Open WebUI, Home Assistant, chat bots). The model's template can only keep
+    earlier reasoning in the prompt (Qwen's preserve_thinking) when the assistant message
+    carries it; without it the prompt also stops matching the stored sequence at that turn
+    and the rest is prefilled again. An answer is found again by its tool-call ids, else by
+    its text together with the message it answered. In memory only, the newest N answers.
+    QZ_KEEP_REASONING=0 turns it off; a request does with preserve_thinking false."""
+    N = 8192
+
+    def __init__(self):
+        self.on = os.environ.get("QZ_KEEP_REASONING", "1") != "0"
+        self.lock = threading.Lock()
+        self.d = collections.OrderedDict()
+
+    @staticmethod
+    def _h(*parts):
+        return hashlib.sha1(json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+    @classmethod
+    def _keys(cls, before, content, calls):
+        keys = ["id:" + c["id"] for c in calls or () if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"]]
+        if isinstance(content, str) and content.strip() and isinstance(before, dict):
+            keys.append("tx:" + cls._h(before.get("role"), before.get("content"), content.strip()))
+        return keys
+
+    def put(self, messages, reasoning, content, calls):
+        """Remember the reasoning of the answer just given to `messages`."""
+        if not self.on or not reasoning or not reasoning.strip() or not messages:
+            return
+        with self.lock:
+            for k in self._keys(messages[-1], content, calls):
+                self.d[k] = reasoning
+                self.d.move_to_end(k)
+            while len(self.d) > self.N:
+                self.d.popitem(last=False)
+
+    def restore(self, messages, kw):
+        """messages with the remembered reasoning put back on the assistant turns that lack
+        theirs -> (messages, turns restored). The request's list is not changed."""
+        if not self.on or not isinstance(messages, list) or (kw or {}).get("preserve_thinking") is False:
+            return messages, 0
+        out, n = messages, 0
+        for i, m in enumerate(messages):
+            if not isinstance(m, dict) or m.get("role") != "assistant" or m.get("reasoning_content") or m.get("reasoning"):
+                continue
+            with self.lock:
+                r = next((self.d[k] for k in self._keys(messages[i - 1] if i else None, m.get("content"), m.get("tool_calls"))
+                          if k in self.d), None)
+            if r:
+                if out is messages:
+                    out = list(messages)
+                out[i] = dict(m, reasoning_content=r)
+                n += 1
+        return out, n
+
+
+REASONING = ReasoningMemory()
+
+
 def tool_finish(finish, calls):
     """The finish to report: tool_calls when the model ended on its own and calls came
     out, so an answer cut at max_new or failed keeps its length or error."""
@@ -1988,7 +2050,11 @@ class Handler(BaseHTTPRequestHandler):
                                      " (QZ_IMG_CACHE)" % self.eng.img_cache)
                 kw, no_think = self._template_kwargs(req)
                 tags = self.eng.dialect.template_tags
-                messages = normalize_messages(req["messages"], keep_arguments=self.eng.arch == "nemochonk")
+                kept, n_kept = REASONING.restore(req["messages"], dict(kw, **({"preserve_thinking": req["preserve_thinking"]}
+                                                                              if "preserve_thinking" in req else {})))
+                if n_kept:
+                    log("reasoning restored on %d assistant turn%s the client sent without it" % (n_kept, "" if n_kept == 1 else "s"))
+                messages = normalize_messages(kept, keep_arguments=self.eng.arch == "nemochonk")
                 text = self.eng.render(escape_specials(messages, tags),
                                        escape_specials(req.get("tools"), tags), kw)
                 if no_think:
@@ -2078,7 +2144,8 @@ class Handler(BaseHTTPRequestHandler):
         think_budget = tb if (chat and tb is not None and tb >= 0) else None
         if req.get("stream"):
             return self._stream(rid, created, chat, prompt, max_new, stop, want_ids, think_open, ign, sampling,
-                                req.get("tools") if chat else None, tr, imgs, notes, think_budget=think_budget)
+                                req.get("tools") if chat else None, tr, imgs, notes, think_budget=think_budget,
+                                messages=req.get("messages") if chat else None)
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
             text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open, think_budget=think_budget) if chat else self.eng.generate)(
@@ -2096,6 +2163,8 @@ class Handler(BaseHTTPRequestHandler):
             if calls:
                 msg["tool_calls"] = calls
             finish = tool_finish(finish, calls)
+            if finish != "error" and not gone:
+                REASONING.put(req.get("messages"), reasoning, msg["content"], calls)
             choice = {"index": 0, "message": msg, "finish_reason": finish}
         else:
             choice = {"index": 0, "text": text, "finish_reason": finish}
@@ -2190,7 +2259,7 @@ class Handler(BaseHTTPRequestHandler):
                 "tokens_per_cycle": round(st.decode_tok / st.decode_cycles, 2) if st.decode_cycles else 0}
 
     def _stream(self, rid, created, chat, prompt, max_new, stop, want_ids, think_open=False, ign=False, sampling=None,
-                tools=None, tr=None, imgs=(), notes=(), think_budget=None):
+                tools=None, tr=None, imgs=(), notes=(), think_budget=None, messages=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -2241,6 +2310,9 @@ class Handler(BaseHTTPRequestHandler):
         if chat:
             calls = ps.close(complete)
             finish = tool_finish(finish, calls)
+            if finish != "error" and not gone:   # what the client got: the stream's calls (their ids), the parse's text
+                r0, c0, _ = self.eng.dialect.parse(text, think_open, tools, complete)
+                REASONING.put(messages, r0, c0, calls)
         self._summary(st, finish, gone, rid)
         self._trace(tr, chat, text, ids, st, finish, think_open, tools, max_new, complete)
         if gone:                                 # nothing goes to a client that left
