@@ -595,7 +595,10 @@ VR_NI int v_slot(const int * sids, int r, int e) {
 VR_NI float v_situ_lx(float gv, float uv, float beta, float lb, const float * dgu0, unsigned xmk, const int * sids,
                       int r, int e, int rsf, int j) {
     if (xmk >> r & 1) {
-        const float * dg = qz_gp(dgu0) + (size_t) r * rsf + v_slot(sids, r, e) * 2 * FFL + j;
+        // dgu0 stays unmarked (a flat load): through qz_gp the adapter verify faults with an
+        // illegal memory access on its first round (AMD clang 23, 2027-01-01; the address is
+        // in range, the cause in the generated code is not isolated)
+        const float * dg = dgu0 + (size_t) r * rsf + v_slot(sids, r, e) * 2 * FFL + j;
         gv += dg[0]; uv += dg[FFL];
     }
     return situ_v(gv, uv, beta, lb);
