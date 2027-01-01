@@ -184,6 +184,62 @@ __device__ __forceinline__ float v8_dot256_16lane(
     v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x1F | (4 << 10)));  // true xor 4
     return v;
 }
+#if defined(QZ_Q41)
+// The Q4_1 routed experts' down rows in the 16-lane mapping (lane li holds values 16 li..
+// of a 256-value row, a block of 32 on lanes 2k, 2k + 1): 8 nibble bytes a lane, one
+// (d, m) pair a block. The sum runs in q41_dot256's order - per pair of blocks (k, k + 4)
+// ((d q.a sa + m am)_k + (d q.a sa)_k+4) + (m am)_k+4, then pairs (0, 1), (2, 3), then both
+// halves - so a row's value is bit-equal to the megakernel's and the decode step's.
+struct q41_w16 { unsigned int a0, a1, dm; };
+__device__ __forceinline__ q41_w16 q41_ld16(const qw & W, int64_t p0, int sub, int li) {
+    constexpr int RV = FFE / 4, RS = FFE / 2 / 8;   // bytes a row: 128 nibble, 32 (d, m)
+    const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc((void *) (qz_sptr((const char *) W.v) + p0 * RV), (short) 0, 4 * RV, 0x00027000);
+    const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) (qz_sptr((const char *) W.s) + p0 * RS), (short) 0, 4 * RS, 0x00027000);
+    const unsigned int voff = (unsigned int) (sub * RV + li * 8), soff = (unsigned int) (sub * RS + (li >> 1) * 4);
+    q41_w16 w;
+    w.a0 = __builtin_amdgcn_raw_buffer_load_b32(rv, voff, 0, 2);
+    w.a1 = __builtin_amdgcn_raw_buffer_load_b32(rv, voff + 4u, 0, 2);
+    w.dm = __builtin_amdgcn_raw_buffer_load_b32(rs, soff, 0, 0);
+    return w;
+}
+// valid in every lane of the 16
+__device__ __forceinline__ float q41_dot256_16lane(const q41_w16 & w, const uint4 & a, float sa, float am, int li) {
+    int dt = q41_dot16(w.a0, w.a1, a);
+    dt += __builtin_amdgcn_update_dpp(0, dt, 0xB1, 0xF, 0xF, true);
+    float d, m;
+    q41_dm(w.dm, d, m);
+    const float mn = (li & 1) == 0 ? (float) dt * d * sa : 0.f;
+    const float mm = (li & 1) == 0 ? m * am : 0.f;
+    const float mnx = qz_dpp<0x128>(mn), mmx = qz_dpp<0x128>(mm);   // the block 8 lanes away
+    const bool lo = li < 8;
+    float v = (((lo ? mn : mnx) + (lo ? mm : mmx)) + (lo ? mnx : mn)) + (lo ? mmx : mm);
+    v += qz_dpp<0x4E>(v);
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x1F | (4 << 10)));
+    v += qz_dpp<0xB1>(v);   // the odd lanes held 0
+    return v;
+}
+// this card's 8 heads of the rows' engram entries, dequantized into its mailbox and the
+// peer's (the megakernel's q41_ple_push): launched before layer 0, read at PLE_LAYER
+// after layer 0's exchanges
+template <class META>
+__global__ void __launch_bounds__(PLE_DIM) k41_v8_ple_push(const q4c_args * Ap, const META * meta) {
+    const auto & A = Ap[0];
+    const int i = threadIdx.x;
+    const int b = i >> 5, g = (i >> 4) & 1, j = i & 15;
+    const int u = blockIdx.x;
+    const int nh = A.ple_nh;
+    const int t = u / nh, h = A.ple_h0 + u % nh;
+    const bool hst = h >= A.ple_ha && h < A.ple_hb;
+    const int64_t r = (int64_t) meta->batch.rows[t].r[h] - (hst ? A.ple_hr0 : A.ple_r0);
+    const unsigned char byte = ((const unsigned char *) (hst ? A.ple_hv : A.ple_v))[r * (PLE_DIM / 2) + b * 16 + g * 8 + (j & 7)];
+    float d, m;
+    q41_dm(((const unsigned int *) (hst ? A.ple_hs : A.ple_s))[r * (PLE_DIM / 32) + b], d, m);
+    const float v = d * (float) (j < 8 ? (byte & 15) : (byte >> 4)) + m;
+    const size_t o = ((size_t) t * PLE_HEADS + h) * PLE_DIM + i;
+    A.ple_mine[o] = v;
+    A.ple_px[o] = v;
+}
+#endif
 
 struct q4_v8_meta {
     int pos0;
@@ -198,6 +254,9 @@ template <int NT>
 struct q4_vws {
     int8_t aq[NT * CY_ACT];
     float as[NT * (CY_ACT / 32)];
+#if defined(QZ_Q41)
+    float asm_[NT * (CY_ACT / 32)];   // Q4_1 experts: per activation block, scale * code sum
+#endif
     int8_t hcr_aq[NT * HCR];
     float hcr_as[NT * (HCR / 32)];
     int ids[NT * NE_USED];
@@ -251,9 +310,14 @@ __global__ void __launch_bounds__(128) k_v8_ple_gather(const q4c_args * Ap, cons
     const int t = u / PLE_HEADS, ph = u % PLE_HEADS;
     const int tid = threadIdx.x;
     const auto & A0 = Ap[0];
+#if defined(QZ_Q41)
+    __builtin_amdgcn_buffer_wbinvl1();   // the peer's half came over the link
+    Ap[t].emb[ph * PLE_DIM + tid] = __builtin_nontemporal_load(A0.ple_mine + ((size_t) t * PLE_HEADS + ph) * PLE_DIM + tid);
+#else
     const int64_t r = ws->meta.batch.rows[t].r[ph];
     Ap[t].emb[ph * PLE_DIM + tid] = (float) A0.ple_v[r * A0.ple_ld + tid]
                                   * __half2float(A0.ple_s[r * (PLE_DIM / 32) + tid / 32]);
+#endif
 }
 
 __global__ void __launch_bounds__(512) k_v8_ple_gate(const q4c_args * Ap, q4_v8_ws * ws) {
@@ -1340,6 +1404,36 @@ __global__ void __launch_bounds__(512, VT > 8 ? 1 : 2) k_v8_moe_geue(const q4c_a
     for (int i = tid; i < VT * (D / 16); i += 512) s_aq[i] = av4[i];
     for (int i = tid; i < VT * (D / 32); i += 512) s_as[i] = ws->as[i];
     __syncthreads();
+#if defined(QZ_Q41)
+    {
+        __shared__ float s_asm[VT * (D / 32)];
+        q41_asum((const int8_t *) s_aq, s_as, s_asm, VT * (D / 32), threadIdx.x, 512);
+        __syncthreads();
+        const q4c_layer & L = Ap[0].L[il];
+        const int nu = ws->nu;
+        const int gw = blockIdx.x * 8 + wave, nw = gridDim.x * 8;
+        for (int rr = gw; rr < nu * FL; rr += nw) {
+            const int k = rr / FL, c = rr % FL;
+            const int64_t prow = (int64_t) __builtin_amdgcn_readfirstlane(ws->ueid[k]) * FL + c;
+            const unsigned int m = __builtin_amdgcn_readfirstlane(ws->umask[k]);
+            int sl[VT];
+            #pragma unroll
+            for (int t = 0; t < VT; ++t) sl[t] = (m >> t) & 1u ? 0 : -1;
+            float g_v[VT], u_v[VT];
+            q41_gu<VT>(L.ge, L.ue, prow, (const int8_t *) s_aq, s_as, s_asm, lane, sl, g_v, u_v);
+            if (lane == 0) {
+                #pragma unroll
+                for (int t = 0; t < VT; ++t)
+                    if (sl[t] >= 0) {
+                        const int slot = ws->uslot[k * VT + t];
+                        Ap[t].g[slot * FL + c] = g_v[t];
+                        Ap[t].u[slot * FL + c] = u_v[t];
+                    }
+            }
+        }
+        return;
+    }
+#endif
 
     const q4c_layer & L = Ap[0].L[il];
     const int nu = ws->nu;
@@ -1445,11 +1539,20 @@ __global__ void __launch_bounds__(512) k_v8_moe_quant(const q4c_args * Ap, WS * 
         am = fmaxf(am, __shfl_xor(am, 4, 8));
         const float d = am / 127.f;
         const float id = am > 0.f ? 127.f / am : 0.f;
+#if defined(QZ_Q41)
+        const int c0 = qz_q8_code(x0, id), c1 = qz_q8_code(x1, id), c2 = qz_q8_code(x2, id), c3 = qz_q8_code(x3, id);
+        ((unsigned int *) (ws->aq + t * CY_ACT))[idx4] = ((unsigned int) c0 & 0xffu) | (((unsigned int) c1 & 0xffu) << 8)
+                                                       | (((unsigned int) c2 & 0xffu) << 16) | (((unsigned int) c3 & 0xffu) << 24);
+        const float dq = qz_q8_scale(d);
+        const float bs = q41_act_bsum(c0, c1, c2, c3, dq);
+        if ((idx4 & 7) == 0) { ws->as[t * (CY_ACT / 32) + (idx4 >> 3)] = dq; ws->asm_[t * (CY_ACT / 32) + (idx4 >> 3)] = bs; }
+#else
         ((unsigned int *) (ws->aq + t * CY_ACT))[idx4] = ((unsigned int) qz_q8_code(x0, id) & 0xffu)
                                                        | (((unsigned int) qz_q8_code(x1, id) & 0xffu) << 8)
                                                        | (((unsigned int) qz_q8_code(x2, id) & 0xffu) << 16)
                                                        | (((unsigned int) qz_q8_code(x3, id) & 0xffu) << 24);
         if ((idx4 & 7) == 0) ws->as[t * (CY_ACT / 32) + (idx4 >> 3)] = qz_q8_scale(d);
+#endif
     };
     q4_act(tid);
     if (tid < (CY_ACT / 4 - 512)) q4_act(512 + tid);
@@ -1464,6 +1567,9 @@ __global__ void __launch_bounds__(256, VT > 8 ? 1 : 3) k_v8_moe_down(const q4c_a
     constexpr int ACT_E32 = NE_USED * (FL / 32); // 64 floats/row
     __shared__ uint4 s_aq[VT * ACT_E16];         // 16,384 B (VT=8) / 8,192 B (VT=4)
     __shared__ float s_as[VT * ACT_E32];         //  2,048 B (VT=8) / 1,024 B (VT=4)
+#if defined(QZ_Q41)
+    __shared__ float s_asm[VT * ACT_E32];        // Q4_1 experts: the blocks' scale * code sum
+#endif
     __shared__ float s_wts[VT * NE_USED];        //    256 B (VT=8) /   128 B (VT=4)
     __shared__ int s_ueid[VT * NE_USED];         //    256 B (VT=8) /   128 B (VT=4)
     __shared__ unsigned int s_umask[VT * NE_USED]; //  256 B (VT=8) /   128 B (VT=4)
@@ -1479,6 +1585,9 @@ __global__ void __launch_bounds__(256, VT > 8 ? 1 : 3) k_v8_moe_down(const q4c_a
     for (int i = tid; i < VT * ACT_E32; i += 256) {
         const int t = i / ACT_E32, j = i % ACT_E32;
         s_as[i] = ws->as[t * (CY_ACT / 32) + j];
+#if defined(QZ_Q41)
+        s_asm[i] = ws->asm_[t * (CY_ACT / 32) + j];
+#endif
     }
     if (tid < VT * NE_USED) {
         s_wts[tid] = ws->wts[tid];
@@ -1522,7 +1631,26 @@ __global__ void __launch_bounds__(256, VT > 8 ? 1 : 3) k_v8_moe_down(const q4c_a
     #pragma unroll
     for (int t = 0; t < VT; ++t) r_down[t] = 0.f;
 
+#if defined(QZ_Q41)
+    #pragma unroll 1
+    for (int k = 0; k < nu; ++k) {
+        const int64_t p = (int64_t) __builtin_amdgcn_readfirstlane(s_ueid[k]) * D + db;
+        const q41_w16 w = q41_ld16(L.de, p, sub, li);
+        unsigned int m = __builtin_amdgcn_readfirstlane(s_umask[k]);
+        while (m) {
+            const int t = __ffs(m) - 1;
+            m &= m - 1;
+            const int sl = __builtin_amdgcn_readfirstlane((int) s_uslot[k * VT + t]);
+            const uint4 av = s_aq[t * ACT_E16 + sl * (FL / 16) + li];
+            const float dot = q41_dot256_16lane(w, av, s_as[t * ACT_E32 + sl * (FL / 32) + k32],
+                                                s_asm[t * ACT_E32 + sl * (FL / 32) + k32], li);
+            if (li == sl) r_down[t] = s_wts[t * NE_USED + sl] * dot;
+        }
+    }
+    if (false) {
+#else
     if (nu > 0) {
+#endif
         qz_v4u w0, w1, w2;
         unsigned short s0, s1, s2;
         ld_exp(0, w0, s0);
@@ -1549,7 +1677,12 @@ __global__ void __launch_bounds__(256, VT > 8 ? 1 : 3) k_v8_moe_down(const q4c_a
     {
         const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc((void *) (dsv_base + db * dsldv), (short) 0, (unsigned int) (4 * dsldv), 0x00027000);
         const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) (dss_base + db * 8), (short) 0, 64, 0x00027000);
+#if defined(QZ_Q41)
+        // the shared expert's Q8_0 rows (voff above is the routed experts' Q8_0 stride)
+        const qz_v4u w = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, (unsigned int) (sub * (int) dsldv + li * 16), 0, 2));
+#else
         const qz_v4u w = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff, 0, 2));
+#endif
         const unsigned short sh = __builtin_amdgcn_raw_buffer_load_b16(rs, soff, 0, 0);
         const float sw = __half2float(__ushort_as_half(sh));
         const int base_lane = sub * 16;
@@ -2620,6 +2753,10 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
     else
 #endif
     hipLaunchKernelGGL(k_v8_embed, dim3(D / 256, VT), dim3(256), 0, st, verify_d, ws_d);
+#if defined(QZ_Q41)
+    if (Ah.ple_nh > 0)
+        hipLaunchKernelGGL((k41_v8_ple_push<q4_v8_meta>), dim3(VT * Ah.ple_nh), dim3(PLE_DIM), 0, st, verify_d, (const q4_v8_meta *) &ws_d->meta);
+#endif
 
     for (int sub_i = sub_begin; sub_i <= sub_end; ++sub_i) {
         const bool is_head = (sub_i == 2 * NL);
@@ -2710,9 +2847,11 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
             hipLaunchKernelGGL((k_v8_moe_geue<VT>), dim3(120), dim3(512), 0, st, verify_d, ws_d, il);
             Q4VGM(10);
             hipLaunchKernelGGL(k_v8_moe_quant<>, dim3(VT), dim3(512), 0, st, verify_d, ws_d);
+#if !defined(QZ_Q41)   // Q4_1 experts: the per-expert down at 8 rows too (the pair list reads Q8_0 rows)
             if constexpr (VT == 8)
                 hipLaunchKernelGGL((k_v8_moe_down_pairs<VT, q4_v8_ws, 4>), dim3(60, 1), dim3(576), 0, st, verify_d, ws_d, il, VT);
             else
+#endif
                 hipLaunchKernelGGL((k_v8_moe_down<VT>), dim3(128), dim3(256), 0, st, verify_d, ws_d, il, VT);
             Q4VGM(11);
         }

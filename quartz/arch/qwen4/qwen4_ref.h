@@ -117,6 +117,8 @@ struct qr_card {
     const float * head_norm = nullptr;
     const int8_t * emb_v = nullptr; const __half * emb_s = nullptr; int64_t emb_ld = 0;
     const int8_t * ple_v = nullptr; const __half * ple_s = nullptr; int64_t ple_ld = 0;
+    int64_t ple_r0 = 0;   // QZ_Q41: the first table row of this card's slice
+    const int8_t * ple_hv = nullptr; const __half * ple_hs = nullptr; int64_t ple_hr0 = 0;   // QZ_Q41: the host heads
     // activations
     float * x, * R, * xn, * li, * lo, * inj, * gate, * mixed, * part, * peer, * blk;
     int8_t * aq; float * as;
@@ -144,6 +146,20 @@ static qw qr_q8(const qz_loader & L, const std::string & name) {
     w.ldv = t->vstride ? t->vstride : t->ne0;
     w.K = (int) t->ne0; w.N = (int) t->ne1;
     return w;
+}
+// the routed experts' and the engram table's weights: Q4_1 in the QZ_Q41 build
+static qw qr_qe(const qz_loader & L, const std::string & name) {
+#if defined(QZ_Q41)
+    const qz_dev_tensor * t = L.get(name.c_str());
+    if (!t || t->type != GGML_TYPE_Q4_1) { fprintf(stderr, "qwen4: %s missing or not Q4_1\n", name.c_str()); throw qr_error{}; }
+    qw w;
+    w.v = (const int8_t *) t->vals; w.s = (const __half *) t->scal;
+    w.ldv = t->vstride ? t->vstride : t->ne0 / 2;
+    w.K = (int) t->ne0; w.N = (int) t->ne1;
+    return w;
+#else
+    return qr_q8(L, name);
+#endif
 }
 static const void * qr_raw(const qz_loader & L, const std::string & name, ggml_type ty) {
     const qz_dev_tensor * t = L.get(name.c_str());
@@ -192,6 +208,9 @@ struct qr_engine {
             if (C[c].dev >= 0 && hipSetDevice(C[c].dev) == hipSuccess)
                 free_weights(C[c].L);
         }
+#if defined(QZ_Q41)
+        free_weights(LH);
+#endif
     }
 
     template <class T> T * alloc(size_t count, bool zero = true) {
@@ -214,6 +233,9 @@ struct qr_engine {
     static int nb(int n) { return (n + QR_TPB - 1) / QR_TPB; }
     void on(int c) { QR_CHECK(hipSetDevice(C[c].dev)); }
 
+#if defined(QZ_Q41)
+    qz_loader LH;   // the engram heads in pinned host memory (q41_place)
+#endif
     bool load(const char * model, const qz_gguf & g) {
         if (Q4_KV_Q8) fprintf(stderr, "qwen4: Q8_0 KV cache build: 272 B a row against 512 in f16\n");
         std::vector<qz_load_target> targets;
@@ -223,10 +245,17 @@ struct qr_engine {
             q40_hooks(K.L, c);
             targets.push_back({&K.L, K.dev, c});
         }
+#if defined(QZ_Q41)
+        const q41_place_t & pl = q41_place();
+        if (pl.b > pl.a) {   // the engram heads in host memory: their own loader, no VRAM
+            q40_hooks(LH, Q41_HOST_CARD);
+            targets.push_back({&LH, C[0].dev, Q41_HOST_CARD});
+        }
+#endif
         if (!qz_load_weights(model, g, targets)) return false;
         for (int c = 1; c < QZ_NC; c++)
             for (const char * h : {"token_embd.weight", "per_layer_token_embd.weight"})
-                if (!qz_host_share(C[c].L, C[0].L, h)) { fprintf(stderr, "qwen4 m2: card %d: no host copy of %s\n", c, h); return false; }
+                if (q40_host_tensor(h) && !qz_host_share(C[c].L, C[0].L, h)) { fprintf(stderr, "qwen4 m2: card %d: no host copy of %s\n", c, h); return false; }
         fprintf(stderr, "qwen4 m2: weights loaded across %d cards in %.1f s\n", QZ_NC, C[0].L.load_seconds);
         if (!qz_peer_enable()) return false;
         for (int c = 0; c < QZ_NC; c++) {
@@ -303,9 +332,9 @@ struct qr_engine {
                 }
                 l.router = qr_f32(L, bn(il, "ffn_gate_inp.weight"));
                 l.sgw = qr_f32(L, bn(il, "ffn_gate_inp_shexp.weight"));
-                l.ge = qr_q8(L, bn(il, "ffn_gate_exps.weight"));
-                l.ue = qr_q8(L, bn(il, "ffn_up_exps.weight"));
-                l.de = qr_q8(L, bn(il, "ffn_down_exps.weight"));
+                l.ge = qr_qe(L, bn(il, "ffn_gate_exps.weight"));
+                l.ue = qr_qe(L, bn(il, "ffn_up_exps.weight"));
+                l.de = qr_qe(L, bn(il, "ffn_down_exps.weight"));
                 l.gs = qr_q8(L, bn(il, "ffn_gate_shexp.weight"));
                 l.us = qr_q8(L, bn(il, "ffn_up_shexp.weight"));
                 l.ds = qr_q8(L, bn(il, "ffn_down_shexp.weight"));
@@ -336,8 +365,20 @@ struct qr_engine {
             if (use_mtp) K.mtp_hidden = alloc<float>(HCD);
             const qw e = qr_q8(L, "token_embd.weight");
             K.emb_v = e.v; K.emb_s = e.s; K.emb_ld = e.ldv;
-            const qw p = qr_q8(L, "per_layer_token_embd.weight");
+#if defined(QZ_Q41)
+            if (c == 0 ? pl.a > 0 : pl.b < PLE_HEADS) {
+                const qw p = qr_qe(L, "per_layer_token_embd.weight");
+                K.ple_v = p.v; K.ple_s = p.s; K.ple_ld = p.ldv;
+            }
+            K.ple_r0 = c == 0 ? 0 : pl.off[pl.b];
+            if (pl.b > pl.a) {
+                const qw p = qr_qe(LH, "per_layer_token_embd.weight");
+                K.ple_hv = p.v; K.ple_hs = p.s; K.ple_hr0 = pl.off[pl.a];
+            }
+#else
+            const qw p = qr_qe(L, "per_layer_token_embd.weight");
             K.ple_v = p.v; K.ple_s = p.s; K.ple_ld = p.ldv;
+#endif
             // shapes the kernels assume
             // the card's first GDN and first attention layer
             const int lb = q4_layer_begin(c), le = q4_layer_end(c);

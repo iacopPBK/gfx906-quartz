@@ -2,6 +2,7 @@
 #include "capi.h"
 #include "gguf.h"
 #include "qwen4_dflash2_taps.h"
+#include "core/env.h"
 
 #include <algorithm>
 #include <cmath>

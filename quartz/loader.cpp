@@ -46,16 +46,23 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
             return false;
         }
         if (card >= 0 && slice && slice(ts[t].name.c_str(), card, ts[t].ne1, ts[t].slice)) {
-            if (!mx && ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_F32) {
+            if (!mx && ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_Q4_1 && ts[t].type != GGML_TYPE_F32) {
                 fprintf(stderr, "qz_loader: cannot slice %s (type)\n", ts[t].name.c_str()); return false;
             }
             const int64_t cu = ts[t].type == GGML_TYPE_F32 ? 1 : 32;
             if (!ts[t].slice.cols.empty()) ts[t].ne0 = (int64_t) ts[t].slice.cols.size() * cu;
             if (!ts[t].slice.rows.empty()) ts[t].ne1 = (int64_t) ts[t].slice.rows.size();
+            if (ts[t].slice.rn > 0) {
+                if (ts[t].type != GGML_TYPE_Q4_1 || !ts[t].slice.rows.empty() || ts[t].slice.r0 < 0
+                    || ts[t].slice.r0 + ts[t].slice.rn > ts[t].src_ne1) {
+                    fprintf(stderr, "qz_loader: bad row range %s\n", ts[t].name.c_str()); return false;
+                }
+                ts[t].ne1 = ts[t].slice.rn;
+            }
             for (int32_t r : ts[t].slice.rows) if ((r < 0 && r != QZ_SLICE_ZERO) || r >= ts[t].src_ne1) { fprintf(stderr, "qz_loader: bad row map %s\n", ts[t].name.c_str()); return false; }
             for (int32_t cc : ts[t].slice.cols) if (cc < 0 || cc * cu >= ts[t].src_ne0) { fprintf(stderr, "qz_loader: bad col map %s\n", ts[t].name.c_str()); return false; }
         }
-        ts[t].vstride = mx ? ts[t].ne0 / 2 : ts[t].ne0;
+        ts[t].vstride = mx || ts[t].type == GGML_TYPE_Q4_1 ? ts[t].ne0 / 2 : ts[t].ne0;
         ts[t].shared = skip && skip(ts[t].name.c_str());
         ts[t].host = !ts[t].shared && host && host(ts[t].name.c_str());
         ts[t].bf16 = !ts[t].shared && ts[t].type == GGML_TYPE_F32 && bf16 && bf16(ts[t].name.c_str());
@@ -209,6 +216,7 @@ struct load_pool {
 int64_t scale_stride(const qz_dev_tensor & t) {
     if (t.type == GGML_TYPE_Q8_0) return t.ne0 / 16;
     if (t.type == GGML_TYPE_MXFP4) return t.ne0 / 32;
+    if (t.type == GGML_TYPE_Q4_1) return t.ne0 / 8;     // (d, m) f16 pairs per block of 32
     return 0;
 }
 
@@ -340,6 +348,43 @@ struct weight_upload {
             }
             return d.host || (submit(d.vals, buf, (size_t) d.bytes()) &&
                               hipEventRecord(ev[cur], st) == hipSuccess);
+        }
+        if (d.type == GGML_TYPE_Q4_1) {
+            // Q4_1, whole, sliced or a row range: gather the selected 20-byte blocks of each
+            // selected row, repack into the nibble plane (K / 2 bytes a row) and the (d, m)
+            // plane (K / 8 bytes a row)
+            const int64_t src_raw = (d.src_ne0 / 32) * 20;
+            const int64_t row_raw = (K / 32) * 20;
+            const int64_t SB = K / 8;
+            const int64_t batch = std::max<int64_t>(1, std::min<int64_t>(N, (int64_t)(CHUNK / (size_t)(VS + SB))));
+            std::vector<uint8_t> rr((size_t) row_raw), zr((size_t) row_raw, 0);
+            const bool whole = d.slice.rows.empty() && d.slice.cols.empty();
+            for (int64_t r = 0; r < N; r += batch) {
+                const int64_t nr = std::min(batch, N - r);
+                auto * dst_vals = (uint8_t *) d.vals + r * VS;
+                auto * dst_scal = (uint8_t *) d.scal + r * SB;
+                // a host tensor's planes are written through the CPU's mapping
+                uint8_t * buf = d.host ? host_vals + r * VS : take();
+                if (!buf) return false;
+                uint8_t * vals = buf;
+                uint16_t * scal = (uint16_t *)(d.host ? host_scal + r * SB : buf + nr * VS);
+                for (int64_t i = 0; i < nr; i++) {
+                    const int64_t sr = d.slice.rn > 0 ? d.slice.r0 + r + i : d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
+                    const uint8_t * use = sr < 0 ? zr.data() : src + sr * src_raw;
+                    if (sr >= 0 && !d.slice.cols.empty()) {
+                        for (size_t b = 0; b < d.slice.cols.size(); b++)
+                            memcpy(rr.data() + b * 20, use + (size_t) d.slice.cols[b] * 20, 20);
+                        use = rr.data();
+                    }
+                    qz_repack_row_q41(use, (int) K, vals + i * VS, scal + i * (K / 16));
+                }
+                if (whole) file.discard_before(off + (size_t) ((d.slice.rn > 0 ? d.slice.r0 : 0) + r + nr) * src_raw, discard_page);
+                if (d.host) continue;
+                if (!submit(dst_vals, vals, (size_t)(nr * VS)) ||
+                    !submit(dst_scal, scal, (size_t)(nr * SB))) return false;
+                CHECK(hipEventRecord(ev[cur], st));
+            }
+            return true;
         }
         auto touch_pages = [](const uint8_t * p, size_t len) {
             volatile uint8_t acc = 0;

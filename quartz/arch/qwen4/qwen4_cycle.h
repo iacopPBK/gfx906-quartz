@@ -45,6 +45,7 @@ __device__ __forceinline__ float4 cy_bf16_unpack4(uint64_t u) {
 __device__ __forceinline__ bool cy_head_wave(int w) { return QR_HQL >= CY_W || w < QR_HQL; }
 constexpr int Q4_TMAX = 8;   // verify rows: the host launches T = 2, 3, 4, and 8
 constexpr int Q4_MTP_TMAX = 3;
+constexpr int Q41_PLE_ROWS = 24;   // QZ_Q41: rows of the engram mailbox, the wide round's capacity (QW_G)
 
 struct q4c_layer {
     const float * hc_norm[2];
@@ -99,6 +100,16 @@ struct q4c_args {
     const __half * pconv;
     float * ple_hist, * ple_pending;
     const int8_t * ple_v; const __half * ple_s; int64_t ple_ld;
+#if defined(QZ_Q41)
+    // the engram table is split by head across the cards (qwen4_tp.h): this card's slice
+    // starts at row ple_r0; its heads' rows land in ple_mine here and ple_px on the peer
+    int64_t ple_r0;
+    // this card gathers heads [ple_h0, ple_h0 + ple_nh); heads [ple_ha, ple_hb) are in pinned
+    // host memory (ple_hv / ple_hs, from table row ple_hr0), the others in its VRAM slice
+    const int8_t * ple_hv; const __half * ple_hs; int64_t ple_hr0;
+    int ple_h0, ple_nh, ple_ha, ple_hb;
+    float * ple_mine, * ple_px;   // [Q41_PLE_ROWS][PLE_HEADS][PLE_DIM]: rows 0.. of the round (8 at most but in a wide round)
+#endif
     const int8_t * emb_v; const __half * emb_s; int64_t emb_ld;
     // head
     qw out_w, head_down, head_up;
@@ -164,6 +175,30 @@ __device__ __forceinline__ void cy_qsa_pool(const q4c_args & A, const qsa_layer 
     if (A.rope3 && j < A.rope3_n) qsa_pool(L, pool, A.rope3[3 * j], A.rope3[3 * j + 1], A.rope3[3 * j + 2], A.rope_base, A.eps, A.ptab);
     else { const int r = j + A.rope_shift; qsa_pool(L, pool, r, r, r, A.rope_base, A.eps, A.ptab); }
 }
+#if defined(QZ_Q41)
+// The kernel prologue's part of the engram rows: this card's 8 heads of rows [0, nt),
+// dequantized from its Q4_1 slice into its own mailbox and the peer's. The first exchange
+// (fence, grid barrier, release) publishes them; layer PLE_LAYER reads them after its
+// acquires, so the peer's half has landed.
+__device__ __forceinline__ void q41_ple_push(const q4c_args & A, const q4c_rows * rows, int nt) {
+    const int i = threadIdx.x;
+    if (i >= PLE_DIM) return;
+    const int b = i >> 5, g = (i >> 4) & 1, j = i & 15;
+    const int nh = A.ple_nh;
+    for (int u = blockIdx.x; u < nt * nh; u += gridDim.x) {
+        const int t = u / nh, h = A.ple_h0 + u % nh;
+        const bool hst = h >= A.ple_ha && h < A.ple_hb;
+        const int64_t r = (int64_t) rows[t].r[h] - (hst ? A.ple_hr0 : A.ple_r0);
+        const unsigned char byte = ((const unsigned char *) (hst ? A.ple_hv : A.ple_v))[r * (PLE_DIM / 2) + b * 16 + g * 8 + (j & 7)];
+        float d, m;
+        q41_dm(((const unsigned int *) (hst ? A.ple_hs : A.ple_s))[r * (PLE_DIM / 32) + b], d, m);
+        const float v = d * (float) (j < 8 ? (byte & 15) : (byte >> 4)) + m;
+        const size_t o = ((size_t) t * PLE_HEADS + h) * PLE_DIM + i;
+        A.ple_mine[o] = v;
+        A.ple_px[o] = v;
+    }
+}
+#endif
 struct q4c_mtp_cu {
     int tok[Q4_MTP_TMAX - 1];
     int pos[Q4_MTP_TMAX - 1];
@@ -1879,6 +1914,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             cy_gdn_sm gdn;
             float x[HD];
             float ws[65];
+#if defined(QZ_Q41)
+            float asm_[CY_ACT / 32];  // Q4_1 experts: per activation block, scale * code sum
+#endif
         } w;
         struct {
             __half buf[Q4_FL_TP * HD];
@@ -1890,6 +1928,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
     int8_t * const s_aq = sm.w.aq;
     float * const s_as = sm.w.as;
     float * const s_mix = sm.w.mix;
+#if defined(QZ_Q41)
+    float * const s_asm = sm.w.asm_;
+#endif
     __shared__ float s_red[CY_W];
     __shared__ float s_red4[CY_W][HC];
     __shared__ float s_inv[HC], s_g[HC];
@@ -1949,6 +1990,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                 }
             }
         }
+#if defined(QZ_Q41)
+        q41_ple_push(Ap[0], batch.rows, T);
+#endif
     }
     bar();
 
@@ -2293,6 +2337,14 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         const bool is_head = (sub_i == 2 * layers);
         const int il = sub_i >> 1, slot = sub_i & 1;
         if (!DRAFT && !is_head && slot == 0 && il == PLE_LAYER) {
+#if defined(QZ_Q41)
+            // E1: the 16 table rows, from the mailbox (this card's 8 heads and the peer's)
+            __builtin_amdgcn_buffer_wbinvl1();
+            {
+                const float * pm = A.ple_mine + (size_t) row * PLE_HEADS * PLE_DIM;
+                cy_quant(PLE_HEADS * PLE_DIM, s_aq, s_as, [&](int i) { return __builtin_nontemporal_load(pm + i); });
+            }
+#else
             // E1: the 16 table rows
             if (blockIdx.x < PLE_HEADS && tid < PLE_DIM) {
                 const int64_t r = rows.r[blockIdx.x];
@@ -2301,6 +2353,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             bar();
             // E2: key and value
             cy_quant(PLE_HEADS * PLE_DIM, s_aq, s_as, [&](int i) { return A.emb[i]; });
+#endif
             cy_gemv_k<D>(A.ple_key, HCD, s_aq, s_as, CY_ID, [&](int r, float v) { A.key[r] = v; });
             cy_gemv_k<D>(A.ple_value, D, s_aq, s_as, CY_ID, [&](int r, float v) { A.val[r] = v; });
             bar();
@@ -2530,6 +2583,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         } else {
             // ---- MoE FFN
             constexpr int FL = FFE / Q4_TP, FSL = FFS / Q4_TP;
+#if defined(QZ_Q41)
+            q41_asum(s_aq, s_as, s_asm, D / 32, tid, CY_T);   // read after F1's barrier
+#endif
             // F1: balanced single-pass 384-task schedule (<= 480 waves): 128 x 2-row gs/us + 256 router!
             {
                 const int gw = wave * nb + blockIdx.x, nw = nb * CY_W;
@@ -2613,7 +2669,11 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                 for (int rr = gw; rr < NEG; rr += nw) {
                     const int64_t prow = (int64_t) s_ids[rr / FL] * FL + rr % FL;
                     float g_v, u_v;
+#if defined(QZ_Q41)
+                    q41_gu<1>(L.ge, L.ue, prow, s_aq, s_as, s_asm, lane, nullptr, &g_v, &u_v);
+#else
                     cy_dot_2k_pair(L.ge, L.ue, prow, s_aq, s_as, lane, g_v, u_v);
+#endif
                     if (lane == 0) { A.g[rr] = g_v; A.u[rr] = u_v; }
                 }
             }
@@ -2631,11 +2691,20 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                     am = fmaxf(am, __shfl_xor(am, 4, 8));
                     const float d = am / 127.f;
                     const float id = am > 0.f ? 127.f / am : 0.f;
+#if defined(QZ_Q41)
+                    const int c0 = qz_q8_code(x0, id), c1 = qz_q8_code(x1, id), c2 = qz_q8_code(x2, id), c3 = qz_q8_code(x3, id);
+                    ((unsigned int *) s_aq)[idx4] = ((unsigned int) c0 & 0xffu) | (((unsigned int) c1 & 0xffu) << 8)
+                                                  | (((unsigned int) c2 & 0xffu) << 16) | (((unsigned int) c3 & 0xffu) << 24);
+                    const float dq = qz_q8_scale(d);
+                    const float bs = q41_act_bsum(c0, c1, c2, c3, dq);
+                    if ((idx4 & 7) == 0) { s_as[idx4 >> 3] = dq; s_asm[idx4 >> 3] = bs; }
+#else
                     ((unsigned int *) s_aq)[idx4] = ((unsigned int) qz_q8_code(x0, id) & 0xffu)
                                                   | (((unsigned int) qz_q8_code(x1, id) & 0xffu) << 8)
                                                   | (((unsigned int) qz_q8_code(x2, id) & 0xffu) << 16)
                                                   | (((unsigned int) qz_q8_code(x3, id) & 0xffu) << 24);
                     if ((idx4 & 7) == 0) s_as[idx4 >> 3] = qz_q8_scale(d);
+#endif
                 };
                 if (CY_ACT / 4 >= CY_T || tid < CY_ACT / 4) q4_act(tid);
                 if (tid < (CY_ACT / 4 - CY_T)) q4_act(CY_T + tid);
@@ -2652,7 +2721,12 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                 const __half * dss_base = qz_sptr(L.ds.s);
                 const int64_t dsldv = L.ds.ldv;
                 constexpr int FL_S = FL / 32;
+#if defined(QZ_Q41)
+                // the shared expert's Q8_0 rows (the routed experts are Q4_1, 128 bytes a row)
+                const unsigned int voff = (unsigned int) (sub * (int) dsldv + li * 16);
+#else
                 const unsigned int voff = (unsigned int) (sub * (int) deldv + li * 16);
+#endif
                 const unsigned int soff = (unsigned int) ((sub * FL_S + k32) * 2);
                 const unsigned int vlim = (unsigned int) (8 * deldv);
                 const unsigned int slim = (unsigned int) (8 * FL_S * 2);
@@ -2660,6 +2734,17 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                     const int d = d0 + sub;
                     const int64_t db = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) d0);
                     float acc = 0.f;
+#if defined(QZ_Q41)
+                    #pragma unroll 1
+                    for (int k = 0; k < NE_USED; k += 2) {
+                        const int eid0 = __builtin_amdgcn_readfirstlane(s_ids[k]);
+                        const int eid1 = __builtin_amdgcn_readfirstlane(s_ids[k + 1]);
+                        const q41_w256 w0 = q41_ld256(L.de, (int64_t) eid0 * D + db, sub, li);
+                        const q41_w256 w1 = q41_ld256(L.de, (int64_t) eid1 * D + db, sub, li);
+                        acc += s_wts[k] * q41_dot256(w0, s_aq + k * FL, s_as + k * (FL / 32), s_asm + k * (FL / 32), li);
+                        acc += s_wts[k + 1] * q41_dot256(w1, s_aq + (k + 1) * FL, s_as + (k + 1) * (FL / 32), s_asm + (k + 1) * (FL / 32), li);
+                    }
+#else
                     #pragma unroll 1
                     for (int k = 0; k < NE_USED; k += 2) {
                         const int eid0 = __builtin_amdgcn_readfirstlane(s_ids[k]);
@@ -2740,6 +2825,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                             }
                         }
                     }
+#endif
                     {
                         const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc((void *) (dsv_base + db * dsldv), (short) 0, (unsigned int) (8 * dsldv), 0x00027000);
                         const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) (dss_base + db * FL_S), (short) 0, slim, 0x00027000);
@@ -2929,6 +3015,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             };
             float x[HD];
             float ws[65];
+#if defined(QZ_Q41)
+            float asm_[T * (CY_ACT / 32)];   // Q4_1 experts: per activation block, scale * code sum
+#endif
         } w;
         cy_gdn_sm_t<T> gdn;
         cy_gdn_sm gdn_b;
@@ -2942,6 +3031,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     int8_t * const s_aq = sm.w.aq;
     float * const s_as = sm.w.as;
     float * const s_mix = sm.w.mix;
+#if defined(QZ_Q41)
+    float * const s_asm = sm.w.asm_;
+#endif
     __shared__ float s_red[CY_W];
     __shared__ float s_red2[T][CY_W];
     __shared__ float s_red4[T][CY_W][HC];
@@ -3045,6 +3137,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             }
         }
     }
+#if defined(QZ_Q41)
+    q41_ple_push(Ap[0], batch_p->rows, T);
+#endif
     bar();
 
     auto mix12_t = [&](const float * nw, const qw & di, const qw & up, bool has_inj, bool pre_quant) {
@@ -3604,6 +3699,15 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                         s_rp[0].ple_hist[(size_t) ((pos0 - n_rep + r) % HIST) * HCD + c] = A0.ple_pending[(size_t) r * HCD + c];
                 }
             }
+#if defined(QZ_Q41)
+            // E1 + E2: the T * 16 table rows from the mailbox (pushed in the prologue), quantized
+            __builtin_amdgcn_buffer_wbinvl1();
+            #pragma unroll QU2
+            for (int t = 0; t < T; ++t) {
+                const float * pm = A0.ple_mine + (size_t) t * PLE_HEADS * PLE_DIM;
+                cy_quant(PLE_HEADS * PLE_DIM, s_aq + t * D, s_as + t * (D / 32), [&](int i) { return __builtin_nontemporal_load(pm + i); });
+            }
+#else
             // E1: gather T * 16 table rows in parallel
             for (int u = blockIdx.x; u < T * PLE_HEADS; u += nb) {
                 if (tid < PLE_DIM) {
@@ -3617,6 +3721,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             #pragma unroll QU2
             for (int t = 0; t < T; ++t)
                 cy_quant(PLE_HEADS * PLE_DIM, s_aq + t * D, s_as + t * (D / 32), [&](int i) { return s_rp[t].emb[i]; });
+#endif
             cy_gemv_2k_paired_t<T>(A0.ple_key, HCD, s_aq, s_as, [&](int t, int r, float v) { s_rp[t].key[r] = v; });
             cy_gemv_2k_paired_t<T>(A0.ple_value, D, s_aq, s_as, [&](int t, int r, float v) { s_rp[t].val[r] = v; });
             bar();
@@ -4045,6 +4150,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         } else {
             // ---- Multi-row MoE FFN with expert deduplication ----
             constexpr int FL = FFE / Q4_TP, FSL = FFS / Q4_TP;
+#if defined(QZ_Q41)
+            q41_asum(s_aq, s_as, s_asm, T * (D / 32), tid, CY_T);   // read after the next barriers
+#endif
             {
                 const int gw = wave * nb + blockIdx.x, nw = nb * CY_W;
                 // Balanced single-pass schedule (384 tasks <= 480 waves on MI50):
@@ -4204,6 +4312,20 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 for (int rr = gw; rr < nu * FL; rr += nw) {
                     const int k = rr / FL, c = rr % FL;
                     const int64_t prow = (int64_t) __builtin_amdgcn_readfirstlane(s_ueid[k]) * FL + c;
+#if defined(QZ_Q41)
+                    {
+                        int sl[T];
+                        #pragma unroll
+                        for (int t = 0; t < T; ++t) sl[t] = __builtin_amdgcn_readfirstlane(s_uslot[k][t]);
+                        float g_v[T], u_v[T];
+                        q41_gu<T>(L.ge, L.ue, prow, s_aq, s_as, s_asm, lane, sl, g_v, u_v);
+                        if (lane == 0) {
+                            #pragma unroll
+                            for (int t = 0; t < T; ++t)
+                                if (sl[t] >= 0) { s_rp[t].g[sl[t] * FL + c] = g_v[t]; s_rp[t].u[sl[t] * FL + c] = u_v[t]; }
+                        }
+                    }
+#else
                     if constexpr (T == 2) {
                         const int sl0 = __builtin_amdgcn_readfirstlane(s_uslot[k][0]);
                         const int sl1 = __builtin_amdgcn_readfirstlane(s_uslot[k][1]);
@@ -4238,6 +4360,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             }
                         }
                     }
+#endif
                 }
             }
             bar();
@@ -4254,11 +4377,20 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     am = fmaxf(am, __shfl_xor(am, 4, 8));
                     const float d = am / 127.f;
                     const float id = am > 0.f ? 127.f / am : 0.f;
+#if defined(QZ_Q41)
+                    const int c0 = qz_q8_code(x0, id), c1 = qz_q8_code(x1, id), c2 = qz_q8_code(x2, id), c3 = qz_q8_code(x3, id);
+                    ((unsigned int *) (s_aq + t * CY_ACT))[idx4] = ((unsigned int) c0 & 0xffu) | (((unsigned int) c1 & 0xffu) << 8)
+                                                                 | (((unsigned int) c2 & 0xffu) << 16) | (((unsigned int) c3 & 0xffu) << 24);
+                    const float dq = qz_q8_scale(d);
+                    const float bs = q41_act_bsum(c0, c1, c2, c3, dq);
+                    if ((idx4 & 7) == 0) { s_as[t * (CY_ACT / 32) + (idx4 >> 3)] = dq; s_asm[t * (CY_ACT / 32) + (idx4 >> 3)] = bs; }
+#else
                     ((unsigned int *) (s_aq + t * CY_ACT))[idx4] = ((unsigned int) qz_q8_code(x0, id) & 0xffu)
                                                                  | (((unsigned int) qz_q8_code(x1, id) & 0xffu) << 8)
                                                                  | (((unsigned int) qz_q8_code(x2, id) & 0xffu) << 16)
                                                                  | (((unsigned int) qz_q8_code(x3, id) & 0xffu) << 24);
                     if ((idx4 & 7) == 0) s_as[t * (CY_ACT / 32) + (idx4 >> 3)] = qz_q8_scale(d);
+#endif
                 };
                 // 2 rows at a time: fully unrolled, 8 rows' loads in flight cost 0.5 ms a round
                 #pragma unroll 2
@@ -4287,7 +4419,12 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 const __half * dss_base = qz_sptr(L.ds.s);
                 const int64_t dsldv = L.ds.ldv;
                 constexpr int FL_S = FL / 32;
+#if defined(QZ_Q41)
+                // the shared expert's Q8_0 rows (the routed experts are Q4_1, 128 bytes a row)
+                const unsigned int voff = (unsigned int) (sub * (int) dsldv + li * 16);
+#else
                 const unsigned int voff = (unsigned int) (sub * (int) deldv + li * 16);
+#endif
                 const unsigned int soff = (unsigned int) ((sub * FL_S + k32) * 2);
                 const unsigned int vlim = (unsigned int) (8 * deldv);
                 const unsigned int slim = (unsigned int) (8 * FL_S * 2);
@@ -4326,6 +4463,23 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     for (int d0 = gw * 8; d0 < D; d0 += nw * 8) {
                         const int d = d0 + sub;
                         const int64_t db = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) d0);
+#if defined(QZ_Q41)
+                        // Q4_1 rows: each unique expert's row group once, its dots stashed per (row, slot)
+                        #pragma unroll 1
+                        for (int k = 0; k < nu; ++k) {
+                            const int eid = __builtin_amdgcn_readfirstlane(s_ueid[k]);
+                            const q41_w256 w0 = q41_ld256(L.de, (int64_t) eid * D + db, sub, li);
+                            unsigned int m0 = __builtin_amdgcn_readfirstlane(s_umask[k]);
+                            while (m0) {
+                                const int t = __ffs(m0) - 1;
+                                m0 &= m0 - 1;
+                                const int sl = __builtin_amdgcn_readfirstlane(s_uslot[k][t]);
+                                const float v = s_wts[t][sl] * q41_dot256(w0, s_aq + t * CY_ACT + sl * FL,
+                                        s_as + t * (CY_ACT / 32) + sl * (FL / 32), s_asm + t * (CY_ACT / 32) + sl * (FL / 32), li);
+                                if (li == 0) sm.w.down[((wave * T + t) * NE_USED + sl) * 8 + sub] = v;
+                            }
+                        }
+#else
                         // the unique experts two at a time, the next pair's loads issued before
                         // this pair's dots (a pass is a chain of nu / 2 load rounds otherwise).
                         // Past the end the load repeats expert nu - 1 (a cache hit, no dots).
@@ -4367,6 +4521,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             run(k + 1, c1);
                             c0 = n0; c1 = n1;
                         }
+#endif
                         {
                             const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc((void *) (dsv_base + db * dsldv), (short) 0, (unsigned int) (8 * dsldv), 0x00027000);
                             const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) (dss_base + db * FL_S), (short) 0, slim, 0x00027000);
@@ -4660,6 +4815,9 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
             float mix[MT * D];
             float x[HD];
             float ws[65];
+#if defined(QZ_Q41)
+            float asm_[MT * (CY_ACT / 32)];   // Q4_1 experts: per activation block, scale * code sum
+#endif
         } w;
         struct {
             __half buf[Q4_FL_TP * HD];
@@ -4800,6 +4958,9 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     int8_t * const s_aq = sm.w.aq;
     float * const s_as = sm.w.as;
     float * const s_mix = sm.w.mix;
+#if defined(QZ_Q41)
+    float * const s_asm = sm.w.asm_;
+#endif
     const q4c_layer & L = A.L[0];
     const bool index = L.index.raw != nullptr;
     const bool sparse = index && cur_pos >= QSA_FIRST;
@@ -5439,6 +5600,9 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     xs++;
     {
         constexpr int FL = FFE / Q4_TP, FSL = FFS / Q4_TP, FL_S = FL / 32;
+#if defined(QZ_Q41)
+        q41_asum(s_aq, s_as, s_asm, D / 32, tid, CY_T);   // read after the next barriers
+#endif
         const int gw = wave * nb + blockIdx.x, nw = nb * CY_W;
         for (int r = gw; r < FSL + NE; r += nw) {
             if (r < FSL) {
@@ -5506,7 +5670,11 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
         for (int rr = gw; rr < NEG; rr += nw) {
             const int64_t prow = (int64_t) s_ids[rr / FL] * FL + rr % FL;
             float g_v, u_v;
+#if defined(QZ_Q41)
+            q41_gu<1>(L.ge, L.ue, prow, s_aq, s_as, s_asm, lane, nullptr, &g_v, &u_v);
+#else
             cy_dot_2k_pair(L.ge, L.ue, prow, s_aq, s_as, lane, g_v, u_v);
+#endif
             if (lane == 0) { A.g[rr] = g_v; A.u[rr] = u_v; }
         }
         bar();
@@ -5519,11 +5687,20 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
             am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0x4E, 0xF, 0xF, true)));
             am = fmaxf(am, __shfl_xor(am, 4, 8));
             const float d = am / 127.f, id = am > 0.f ? 127.f / am : 0.f;
+#if defined(QZ_Q41)
+            const int c0 = qz_q8_code(x0, id), c1 = qz_q8_code(x1, id), c2 = qz_q8_code(x2, id), c3 = qz_q8_code(x3, id);
+            ((unsigned int *) s_aq)[idx4] = ((unsigned int) c0 & 0xffu) | (((unsigned int) c1 & 0xffu) << 8)
+                                          | (((unsigned int) c2 & 0xffu) << 16) | (((unsigned int) c3 & 0xffu) << 24);
+            const float dq = qz_q8_scale(d);
+            const float bs = q41_act_bsum(c0, c1, c2, c3, dq);
+            if ((idx4 & 7) == 0) { s_as[idx4 >> 3] = dq; s_asm[idx4 >> 3] = bs; }
+#else
             ((unsigned int *) s_aq)[idx4] = ((unsigned int) qz_q8_code(x0, id) & 0xffu)
                                           | (((unsigned int) qz_q8_code(x1, id) & 0xffu) << 8)
                                           | (((unsigned int) qz_q8_code(x2, id) & 0xffu) << 16)
                                           | (((unsigned int) qz_q8_code(x3, id) & 0xffu) << 24);
             if ((idx4 & 7) == 0) s_as[idx4 >> 3] = qz_q8_scale(d);
+#endif
         };
         if (CY_ACT / 4 >= CY_T || tid < CY_ACT / 4) q4_act(tid);
         if (tid < (CY_ACT / 4 - CY_T)) q4_act(CY_T + tid);
@@ -5536,7 +5713,12 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
         const char * dsv_base = qz_sptr((const char *) L.ds.v);
         const __half * dss_base = qz_sptr(L.ds.s);
         const int64_t dsldv = L.ds.ldv;
+#if defined(QZ_Q41)
+        // the shared expert's Q8_0 rows (the routed experts are Q4_1, 128 bytes a row)
+        const unsigned int voff = (unsigned int) (sub * (int) dsldv + li * 16);
+#else
         const unsigned int voff = (unsigned int) (sub * (int) deldv + li * 16);
+#endif
         const unsigned int soff = (unsigned int) ((sub * FL_S + k32) * 2);
         const unsigned int vlim = (unsigned int) (8 * deldv);
         const unsigned int slim = (unsigned int) (8 * FL_S * 2);
@@ -5544,6 +5726,17 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
             const int d = d0 + sub;
             const int64_t db = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) d0);
             float acc = 0.f;
+#if defined(QZ_Q41)
+            #pragma unroll 1
+            for (int k = 0; k < NE_USED; k += 2) {
+                const int eid0 = __builtin_amdgcn_readfirstlane(s_ids[k]);
+                const int eid1 = __builtin_amdgcn_readfirstlane(s_ids[k + 1]);
+                const q41_w256 w0 = q41_ld256(L.de, (int64_t) eid0 * D + db, sub, li);
+                const q41_w256 w1 = q41_ld256(L.de, (int64_t) eid1 * D + db, sub, li);
+                acc += s_wts[k] * q41_dot256(w0, s_aq + k * FL, s_as + k * (FL / 32), s_asm + k * (FL / 32), li);
+                acc += s_wts[k + 1] * q41_dot256(w1, s_aq + (k + 1) * FL, s_as + (k + 1) * (FL / 32), s_asm + (k + 1) * (FL / 32), li);
+            }
+#else
             #pragma unroll 1
             for (int k = 0; k < NE_USED; k += 2) {
                 const int eid0 = __builtin_amdgcn_readfirstlane(s_ids[k]);
@@ -5615,6 +5808,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
                     }
                 }
             }
+#endif
             {
                 const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc((void *) (dsv_base + db * dsldv), (short) 0, (unsigned int) (8 * dsldv), 0x00027000);
                 const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) (dss_base + db * FL_S), (short) 0, slim, 0x00027000);

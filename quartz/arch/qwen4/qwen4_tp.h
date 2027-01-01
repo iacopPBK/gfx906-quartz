@@ -23,6 +23,7 @@ static inline int q40_vhead(int card, int j, int nc) {
     return (j / kl) * HK + kl * card + j % kl;
 }
 
+constexpr int Q41_HOST_CARD = 2;   // QZ_Q41: the loader "card" of the engram heads in host memory
 // slice of tensor `name` for card of nc. Returns false for a replicated tensor
 static inline bool q40_tp_spec(const char * name, int card, int nc, int64_t ne1, qz_slice & s) {
     s.rows.clear();
@@ -32,6 +33,19 @@ static inline bool q40_tp_spec(const char * name, int card, int nc, int64_t ne1,
         q40_range(s.rows, (int) (ne1 / nc) * c, (int) (ne1 / nc));
         return true;
     }
+#if defined(QZ_Q41)
+    // the engram table in VRAM, by n-gram head: card 0 heads 0..7, card 1 heads 8..15
+    // (qwen4_q41.h Q41_PLE_SPLIT); each card reads its 8 rows and writes them to both
+    // (q41_place: card 0 rows [0, off[a]), card 1 rows [off[b], end), the host pseudo-card 2
+    // rows [off[a], off[b]); a part with no rows is skipped, q40_skip_tensor)
+    if (strcmp(name, "per_layer_token_embd.weight") == 0) {
+        if (nc != 2) return false;
+        const q41_place_t & pl = q41_place();
+        s.r0 = c == 0 ? 0 : c == 1 ? pl.off[pl.b] : pl.off[pl.a];
+        s.rn = c == 0 ? pl.off[pl.a] : c == 1 ? ne1 - pl.off[pl.b] : pl.off[pl.b] - pl.off[pl.a];
+        return true;
+    }
+#endif
     if (strncmp(name, "blk.", 4) != 0) return false;
     const char * suf = strchr(name + 4, '.');
     if (!suf) return false;
@@ -122,17 +136,30 @@ static inline constexpr int  q4_stage_attn(int stage) {
 
 // the loader's hook: TP slice inside each card's group (TP2 or TP4)
 static inline bool q40_tp_slice(const char * name, int card, int64_t ne1, qz_slice & s) {
+#if defined(QZ_Q41)
+    if (card == Q41_HOST_CARD) return strcmp(name, "per_layer_token_embd.weight") == 0 && q40_tp_spec(name, 2, 2, ne1, s);
+#endif
     return q40_tp_spec(name, q4_local(card), Q4_TP, ne1, s);
 }
 
 // the tensors read a few rows at a time, in pinned host memory once for every card
 static inline bool q40_host_tensor(const char * name) {
+#if defined(QZ_Q41)
+    return strcmp(name, "token_embd.weight") == 0;
+#endif
     return strcmp(name, "token_embd.weight") == 0 || strcmp(name, "per_layer_token_embd.weight") == 0;
 }
 
 // tensors card `c` should skip during load: host tensors on c > 0, and non-owned stage tensors in 2x2
 static inline bool q40_skip_tensor(int c, const char * name) {
     if (c > 0 && q40_host_tensor(name)) return true;
+#if defined(QZ_Q41)
+    if (strcmp(name, "per_layer_token_embd.weight") == 0) {
+        const q41_place_t & pl = q41_place();
+        return c == 0 ? pl.a == 0 : c == 1 ? pl.b == PLE_HEADS : pl.a == pl.b;
+    }
+    if (c == Q41_HOST_CARD) return true;
+#endif
     if constexpr (Q4_PP == 2) {
         if (strncmp(name, "blk.", 4) == 0) {
             const int il = (int) strtol(name + 4, nullptr, 10);

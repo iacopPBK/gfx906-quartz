@@ -1586,6 +1586,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                 for (int t = 0; t < sh.T[j]; ++t) tk1[R + t] = r1[j][t];
                 R += sh.T[j];
             }
+            if (R > q4w_capacity()) continue;   // a shape past the round's capacity (16 rows with Q4_1 experts)
             int R2 = 0;
             for (int j = 0; j < NS; ++j) { for (int t = 0; t < nrow2[j]; ++t) tk2[R2 + t] = r2[j][t]; R2 += nrow2[j]; }
             // Time the full-width first round as well as the replay round. Each timed

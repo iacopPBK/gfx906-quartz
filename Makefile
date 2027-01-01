@@ -44,7 +44,7 @@ OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o) $(XG_SRC:.cc=.o))
 DEPS    := $(OBJECTS:.o=.d)
 CONFIG  := $(BIN)/obj/build-config
 
-.PHONY: all lib tp4 tp4_tp kvq8 tp4-kvq8 mtmd clean FORCE
+.PHONY: all lib tp4 tp4_tp kvq8 tp4-kvq8 q41 mtmd clean FORCE
 .DELETE_ON_ERROR:
 all: lib
 lib: $(BIN)/libquartz.so
@@ -65,6 +65,11 @@ kvq8:
 	$(MAKE) BIN=build/kvq8 CXXFLAGS="$(CXXFLAGS) -DQZ_QWEN4_KV_Q8" lib
 tp4-kvq8:
 	$(MAKE) BIN=build/tp4-kvq8 CXXFLAGS="$(CXXFLAGS) -DQZ_NC=4 -DQZ_QWEN4_KV_Q8" lib
+
+# Qwen4 with Q4_1 routed experts and engram table (a GGUF from scripts/qwen4_q41/convert.py),
+# two cards, into build/q41. This build does not load the Q8_0 file.
+q41:
+	$(MAKE) BIN=build/q41 CXXFLAGS="$(CXXFLAGS) -DQZ_Q41" lib
 
 # Qwen4 on four cards as one 4-way tensor-parallel group (Q4_TP 4, no stages), into build/tp4_tp
 tp4_tp:

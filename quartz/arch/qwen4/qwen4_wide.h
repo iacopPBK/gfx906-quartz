@@ -233,12 +233,19 @@ constexpr int QW_G = 24;   // capacity, independent of the scheduling limit
 using q4w_ws = q4_vws<QW_G>;
 
 static inline bool q4w_allow24() {
+#if defined(QZ_Q41)
+    return false;   // Q4_1 experts: the MoE runs on the graph verifier's kernels, 16 rows at most (q4w_moe)
+#else
     static const bool on = qz_env_int("QZ_Q4_WIDE_R", 24) == QW_G;
     return on;
+#endif
 }
 
 // MSCHK=7 exercises every shape independently of the serving limit.
 static inline int q4w_capacity() {
+#if defined(QZ_Q41)
+    return 16;
+#endif
     static const int rows = q4w_allow24() || qz_env_int("QZ_Q4_MSCHK", 0) == 7 ? QW_G : 16;
     return rows;
 }
@@ -253,7 +260,15 @@ static inline void q4w_moe(const q4c_args * Ap, WS * ws, int il, int nr, hipStre
                            const std::function<void(int)> & mark = nullptr) {
     constexpr int FSL = FFS / 2;
     auto mk = [&](int k) { if (mark) mark(k); };
-    if constexpr (VT > 8) {
+#if defined(QZ_Q41)
+    // Q4_1 experts: the wide gate/up and down kernels read Q8_0 expert rows. The graph
+    // verifier's kernels have the Q4_1 paths and take any VT up to 16 (bit-equal rows).
+    static_assert(VT <= 16, "Q4_1 experts: the wide MoE holds 16 rows at most");
+    constexpr bool wide_k = false;
+#else
+    constexpr bool wide_k = VT > 8;
+#endif
+    if constexpr (wide_k) {
         constexpr int NG = (VT + 7) / 8;   // row groups of 8
         hipLaunchKernelGGL((k_v8_moe_gsus_router_wide<VT, WS>), dim3(48 * NG + 1), dim3(512), 0, st, Ap, ws, il, nr);
         mk(0);
@@ -321,10 +336,39 @@ __global__ void __launch_bounds__(128) k_w_ple_gather(const q4c_args * Ap, const
     const int t = u / PLE_HEADS, ph = u % PLE_HEADS;
     const int tid = threadIdx.x;
     const auto & A0 = Ap[0];
+#if defined(QZ_Q41)
+    __builtin_amdgcn_buffer_wbinvl1();   // the peer's heads came over the link (k41_w_ple_push)
+    Ap[t].emb[ph * PLE_DIM + tid] = __builtin_nontemporal_load(A0.ple_mine + ((size_t) t * PLE_HEADS + ph) * PLE_DIM + tid);
+#else
     const int64_t r = wm->rows[t].r[ph];
     Ap[t].emb[ph * PLE_DIM + tid] = (float) A0.ple_v[r * A0.ple_ld + tid]
                                   * __half2float(A0.ple_s[r * (PLE_DIM / 32) + tid / 32]);
+#endif
 }
+
+#if defined(QZ_Q41)
+static_assert(QW_G <= Q41_PLE_ROWS, "the engram mailbox holds a wide round's rows");
+// this card's heads of the rows' engram entries, dequantized into its mailbox and the
+// peer's (k41_v8_ple_push for the wide round's rows): launched with the embed, read at
+// PLE_LAYER after layer 0's exchanges. grid (R * ple_nh), block PLE_DIM
+__global__ void __launch_bounds__(PLE_DIM) k41_w_ple_push(const q4c_args * Ap, const q4w_meta * wm) {
+    const auto & A = Ap[0];
+    const int i = threadIdx.x;
+    const int b = i >> 5, g = (i >> 4) & 1, j = i & 15;
+    const int u = blockIdx.x;
+    const int nh = A.ple_nh;
+    const int t = u / nh, h = A.ple_h0 + u % nh;
+    const bool hst = h >= A.ple_ha && h < A.ple_hb;
+    const int64_t r = (int64_t) wm->rows[t].r[h] - (hst ? A.ple_hr0 : A.ple_r0);
+    const unsigned char byte = ((const unsigned char *) (hst ? A.ple_hv : A.ple_v))[r * (PLE_DIM / 2) + b * 16 + g * 8 + (j & 7)];
+    float d, m;
+    q41_dm(((const unsigned int *) (hst ? A.ple_hs : A.ple_s))[r * (PLE_DIM / 32) + b], d, m);
+    const float v = d * (float) (j < 8 ? (byte & 15) : (byte >> 4)) + m;
+    const size_t o = ((size_t) t * PLE_HEADS + h) * PLE_DIM + i;
+    A.ple_mine[o] = v;
+    A.ple_px[o] = v;
+}
+#endif
 
 // Wide PLE gate: grid (nr), block 512
 __global__ void __launch_bounds__(512) k_w_ple_gate(const q4c_args * Ap, q4w_ws * ws) {
@@ -1314,6 +1358,10 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
     hipStream_t st = k.st;
     if (part < 0) {
         hipLaunchKernelGGL(k_w_embed, dim3(D / 256, R), dim3(256), 0, st, Ap, ws, wm);
+#if defined(QZ_Q41)
+        if (Ah.ple_nh > 0)
+            hipLaunchKernelGGL(k41_w_ple_push, dim3(R * Ah.ple_nh), dim3(PLE_DIM), 0, st, Ap, wm);
+#endif
         return;
     }
     const int sub_i = part;
@@ -1400,8 +1448,10 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
             hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(R), dim3(512), 0, st, Ap, ws, -1);
             q4w_gemv<1>(R, st, Ap, ws, (const char *) L.wo.v, L.wo.s, D);
         }
+#if !defined(QZ_Q41)
     } else if (R > 16) {
         q4w_moe<24>(Ap, ws, il, R, st);
+#endif
     } else {
         q4w_moe<16>(Ap, ws, il, R, st);
     }
