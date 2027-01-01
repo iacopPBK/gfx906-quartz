@@ -243,6 +243,29 @@ themselves, and from their templates in the GGUF:
   `plain`, `dflash2-fused` / `dflash2-serial`). Without `--drafter`, Qwen4 runs its
   own MTP rounds unless `QZ_QWEN4_MTP=0` (`mtp`, else `plain`).
 
+## LoRA adapters
+
+Inkling only. An adapter is a llama.cpp adapter GGUF (`convert_lora_to_gguf.py`) with
+attention (`q`, `k`, `v`, `gate`, `attn_output`) and routed-expert targets. The base
+weights are not changed: the low-rank terms are added at run time, so requests with
+different adapters, or none, share one loaded model, also inside a batch.
+
+- **Load:** `--lora NAME=PATH[:SCALE]` at start (repeatable), or
+  `POST /lora-adapters/load {"name", "path", "scale"}` when the server runs with
+  `--lora-dir` (paths resolve inside it only). `POST /lora-adapters/unload {"name"}`
+  drops one. `GET /lora-adapters` lists them.
+- **Pick per request:** `"lora": "NAME"` or `"lora": {"name": "NAME", "scale": 0.5}`,
+  or use the adapter's name as `model` (adapters are listed in `/v1/models`). One
+  adapter per request. An unknown name is a 400.
+- **Default:** `--lora-default NAME[:SCALE]`, or llama-server's
+  `POST /lora-adapters [{"id": 0, "scale": 1.0}]`, sets the adapter of requests that
+  name none.
+- **Cache:** a stored sequence is keyed by its adapter and scale, so a history cached
+  under one adapter is never reused under another or under the base model.
+
+The other models answer a load with an error, and a request for an adapter that is not
+loaded with a 400.
+
 ## Chat template
 
 The template stored in the target GGUF, run with jinja2. Hugging Face

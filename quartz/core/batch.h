@@ -75,6 +75,7 @@ inline void qz_bemit(qz_bstream & b, const int32_t * v, int na) {
 // capture ends before the first pick, and the batch samples a stream with its own chain
 inline int qz_batch_generate(qz_ctx * c, qz_req & r, qz_stats & st) {
     c->owner_req = r.owner;
+    c->lora_req = r.lora; c->lora_scale_req = r.lora_scale;
     c->req_slice = r.slice;
     c->req_id = r.id;
     c->req_emitted = (int) r.emitted.size();

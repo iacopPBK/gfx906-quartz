@@ -187,7 +187,8 @@ class QzReqC(ctypes.Structure):
                 ("max_new", ctypes.c_int),
                 ("stop", ctypes.POINTER(ctypes.c_int32)), ("n_stop", ctypes.c_int),
                 ("smp", ctypes.POINTER(QzSampling)), ("owner", ctypes.c_char_p),
-                ("cb", EMIT_CB), ("user", ctypes.c_void_p)]
+                ("cb", EMIT_CB), ("user", ctypes.c_void_p),
+                ("lora1", ctypes.c_int), ("lora_scale", ctypes.c_float)]   # adapter id + 1 (0: base), its scale
 
 # capi.h's QZ_SCHEMA_* flags
 SCHEMA_THINK, SCHEMA_IN_THINK, SCHEMA_TOOLS = 1, 2, 4
@@ -290,6 +291,10 @@ class Engine:
         L.qz_wait.restype = ctypes.c_int
         L.qz_wait.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(QzStats)]
         L.qz_abort_id.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.qz_lora_load.restype = ctypes.c_int
+        L.qz_lora_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_float]
+        L.qz_lora_unload.restype = ctypes.c_int
+        L.qz_lora_unload.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.qz_max_ctx.argtypes = [ctypes.c_void_p]
         L.qz_model_info_get.argtypes = [ctypes.c_void_p, ctypes.POINTER(QzInfo)]
         L.qz_vision_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -309,6 +314,8 @@ class Engine:
             L.qz_kv_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
                                       ctypes.POINTER(ctypes.c_int)]
         self.L = L
+        self.loras = {}                       # name -> {"id", "name", "path", "scale"} (runtime adapters)
+        self.lora_mu = threading.Lock()
         self.vision = False
         self.reuse, self.reuse_lock = [], threading.Lock()
         self.tok = L.qz_tok_open(model.encode())
@@ -466,6 +473,73 @@ class Engine:
             raise ValueError("%d images, %d image tokens in the prompt" % (len(imgs), k))
         return out
 
+    def lora_load(self, name, path, scale=1.0):
+        """Load an adapter GGUF under name: its entry. ValueError when the engine refuses."""
+        with self.lora_mu:
+            if not name or name in self.loras:
+                raise ValueError("adapter name %r is empty or taken" % name)
+            i = self.L.qz_lora_load(self.ctx, str(path).encode(), float(scale))
+            if i < 0:
+                raise ValueError("the engine could not load %s (the log says why)" % path)
+            self.loras[name] = {"id": i, "name": name, "path": str(path), "scale": float(scale)}
+            log("lora: %r loaded from %s (id %d, scale %g)" % (name, path, i, scale))
+            return self.loras[name]
+
+    def lora_unload(self, name):
+        with self.lora_mu:
+            e = self.loras.get(name)
+            if e is None:
+                raise ValueError("no adapter named %r" % name)
+            self.L.qz_lora_unload(self.ctx, e["id"])
+            del self.loras[name]
+            log("lora: %r unloaded" % name)
+
+    def lora_list(self):
+        with self.lora_mu:
+            return sorted(self.loras.values(), key=lambda a: a["id"])
+
+    def attach_vision(self, mmproj):
+        if self.L.qz_vision_attach(self.ctx, mmproj.encode()) != 0:
+            raise RuntimeError("projector load failed: %s" % mmproj)
+        self.vision = True
+
+    def add_images(self, blobs):
+        """Encode image files into [(id, nx, ny)], cached by content in libquartz."""
+        out = []
+        with self.img_lock:
+            for b in blobs:
+                nx, ny = ctypes.c_int(), ctypes.c_int()
+                t0 = time.time()
+                i = self.L.qz_image_add(self.ctx, b, len(b), ctypes.byref(nx), ctypes.byref(ny))
+                if i < 0:
+                    # stb_image reads JPEG/PNG/BMP/GIF/TGA but not WebP etc.: retry as PNG
+                    png = reencode_png(b)
+                    if png is not None:
+                        i = self.L.qz_image_add(self.ctx, png, len(png), ctypes.byref(nx), ctypes.byref(ny))
+                if i < 0:
+                    raise ValueError("image %d (%s) could not be decoded or encoded"
+                                     % (len(out), image_kind(b)))
+                log("image %d: %dx%d = %d tok, %.0f ms"
+                    % (len(out), nx.value, ny.value, nx.value * ny.value, 1000 * (time.time() - t0)))
+                out.append((i, nx.value, ny.value))
+        return out
+
+    def expand_images(self, prompt, imgs):
+        """Expand each image token of the template to one per row of its image."""
+        out, k = [], 0
+        end = self.tokenize(self.dialect.image_end) if self.dialect.image_end else []
+        for t in prompt:
+            if t == self.img_pad:
+                if k >= len(imgs):
+                    raise ValueError("more image tokens than images")
+                out += [t] * (imgs[k][1] * imgs[k][2]) + end
+                k += 1
+            else:
+                out.append(t)
+        if k != len(imgs):
+            raise ValueError("%d images, %d image tokens in the prompt" % (len(imgs), k))
+        return out
+
     def render(self, messages, tools=None, kwargs=None):
         if self.template is None:
             raise ValueError("model has no chat template")
@@ -569,7 +643,7 @@ class Engine:
 
     def generate(self, prompt, max_new, on_text, stop_strings=(), want_ids=False, ignore_eos=False, sampling=None,
                  images=(), special=False, watch=None, session=None, record=None, schema=None,
-                 think_budget=None, think_open=False):
+                 think_budget=None, think_open=False, lora=None):
         """Blocking: the request joins the engine's queue and this waits for it. on_text(str)
         gets text deltas and stops on False; special keeps control tokens as text. Returns
         (text, ids, stats, finish_reason). session is the request's x-session-id, if any: it
@@ -662,6 +736,11 @@ class Engine:
             req.stop, req.n_stop = stops, len(eog)
             req.smp = ctypes.pointer(sampling) if sampling is not None else None
             req.owner = session.encode("utf-8", "replace") if session else None
+            e = None
+            if lora:                                             # lora: (name, scale) or None
+                with self.lora_mu:
+                    e = self.loras.get(lora[0])
+            req.lora1, req.lora_scale = (e["id"] + 1, float(lora[1])) if e else (0, 1.0)
             req.cb = EMIT_CB(cb)   # held by req until qz_wait returns: the engine calls it
             req.user = None
             if schema is not None:
@@ -1682,8 +1761,16 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/stats":
             self._json(200, stats_json())        # the monitor's answer: no engine contact
         elif self.path == "/v1/models":
-            self._json(200, {"object": "list", "data": [{"id": self.model_id, "object": "model",
-                                                         "owned_by": "quartz", "max_ctx": self.eng.max_ctx}]})
+            data = [{"id": self.model_id, "object": "model", "owned_by": "quartz", "max_ctx": self.eng.max_ctx}]
+            for a in getattr(self.eng, "lora_list", lambda: ())():   # an adapter is also usable as a model name
+                data.append({"id": a["name"], "object": "model", "owned_by": "quartz", "max_ctx": self.eng.max_ctx,
+                             "parent": self.model_id, "lora": True})
+            self._json(200, {"object": "list", "data": data})
+        elif self.path == "/lora-adapters":
+            dflt = getattr(self.args, "lora_default", None)
+            self._json(200, [{"id": a["id"], "name": a["name"], "path": a["path"],
+                              "scale": (dflt[1] if dflt and dflt[0] == a["name"] else 0.0), "load_scale": a["scale"]}
+                             for a in self.eng.lora_list()])
         elif urllib.parse.urlsplit(self.path).path in ("/", "/index.html") \
                 or urllib.parse.urlsplit(self.path).path.startswith("/static/"):
             # The UI. Only these paths are new: the endpoints above keep matching the request
@@ -1702,6 +1789,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._complete(req, chat=True)
             if self.path == "/v1/completions":
                 return self._complete(req, chat=False)
+            if self.path.startswith("/lora-adapters"):
+                return self._lora_admin(req)
             self._err(404, "not found")
         except BadRequest as e:
             self._err(e.code, str(e))
@@ -1947,8 +2036,95 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("%s must be a JSON schema, not %s" % (name, json_type(schema)))
         return schema
 
+    def _lora_path(self, path):
+        """An adapter path inside --lora-dir (relative names resolve there)."""
+        if not getattr(self.args, "lora_dir", None):
+            raise ValueError("loading adapters over HTTP is off (start the server with --lora-dir)")
+        root = os.path.realpath(os.path.expanduser(self.args.lora_dir))
+        p = os.path.realpath(os.path.join(root, os.path.expanduser(str(path))))
+        if os.path.commonpath([root, p]) != root:
+            raise ValueError("adapters load from %s only (--lora-dir)" % root)
+        return p
+
+    def _lora_admin(self, req):
+        """POST /lora-adapters/load {name, path, scale}, /lora-adapters/unload {name}, and
+        llama-server's POST /lora-adapters [{id, scale}]: the default adapter for requests
+        that name none (at most one with scale != 0; all 0 clears it)."""
+        sc = self.eng
+        try:
+            if self.path == "/lora-adapters/load":
+                e = sc.lora_load(req.get("name") or os.path.splitext(os.path.basename(str(req.get("path", ""))))[0],
+                                 self._lora_path(req.get("path", "")), float(req.get("scale", 1.0)))
+                return self._json(200, {"ok": True, "id": e["id"], "name": req.get("name") or os.path.splitext(os.path.basename(e["path"]))[0]})
+            if self.path == "/lora-adapters/unload":
+                name = req.get("name")
+                if name is None and req.get("id") is not None:
+                    name = next((a["name"] for a in sc.lora_list() if a["id"] == int(req["id"])), None)
+                d = getattr(self.args, "lora_default", None)
+                sc.lora_unload(name)
+                if d and d[0] == name:
+                    self.args.lora_default = None
+                return self._json(200, {"ok": True})
+            if self.path == "/lora-adapters":
+                lo, err = self._lora_pick(req if isinstance(req, list) else req.get("adapters", []))
+                if err:
+                    return self._err(400, err)
+                self.args.lora_default = lo
+                log("lora: default adapter %s" % ("%s at %g" % lo if lo else "none"))
+                return self._json(200, {"ok": True, "default": lo[0] if lo else None})
+        except (ValueError, TypeError) as e:
+            return self._err(400, str(e))
+        self._err(404, "not found")
+
+    def _lora_pick(self, spec):
+        """A request's adapter: "name", {"name"|"id", "scale"}, or llama-server's
+        [{"id", "scale"}] with at most one non-zero scale. -> ((name, scale) or None, error)"""
+        sc = self.eng
+        if spec is None or spec == [] or spec == "":
+            return None, None
+        by_id = {a["id"]: a["name"] for a in sc.lora_list()}
+        names = set(by_id.values())
+        def one(x):
+            if isinstance(x, str):
+                return x, 1.0
+            if isinstance(x, dict):
+                n = x.get("name")
+                if n is None and x.get("id") is not None:
+                    i = x["id"]
+                    n = by_id.get(int(i)) if not isinstance(i, str) or i.isdigit() else i
+                return n, float(x.get("scale", 1.0))
+            raise ValueError("lora entries are names or {name|id, scale}")
+        items = [one(x) for x in (spec if isinstance(spec, list) else [spec])]
+        items = [(n, s) for n, s in items if s != 0.0]
+        if not items:
+            return None, None
+        if len(items) > 1:
+            return None, "one adapter per request (got %d with a non-zero scale)" % len(items)
+        n, s = items[0]
+        if n not in names:
+            return None, "no adapter named %r (loaded: %s)" % (n, ", ".join(sorted(names)) or "none")
+        return (n, s), None
+
+    def _req_lora(self, req):
+        """The request's adapter: its "lora" field, else a model name that is an adapter's
+        (its name), else --lora-default. -> (name, scale) or None"""
+        if "lora" in req:
+            lo, err = self._lora_pick(req["lora"])
+            if err:
+                raise BadRequest("lora: %s" % err)
+            return lo
+        m = str(req.get("model") or "")
+        if m in getattr(self.eng, "loras", ()):
+            return (m, 1.0)
+        return getattr(self.args, "lora_default", None)
+
     def _complete(self, req, chat):
         self._validate(req, chat)
+        try:
+            lora = self._req_lora(req)
+        except (ValueError, TypeError) as e:
+            raise BadRequest("lora: %s" % e)
+        self._lora_kw = {"lora": lora} if lora else {}
         sampling, err, notes = self._sampling(req)
         if err:
             return self._err(400, err)
@@ -2084,7 +2260,7 @@ class Handler(BaseHTTPRequestHandler):
             text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open, think_budget=think_budget) if chat else self.eng.generate)(
                 prompt, max_new, lambda s: True, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
                 sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
-                schema=self.schema, special=chat and self.eng.dialect.output_specials(think_open, req.get("tools")))
+                schema=self.schema, **self._lora_kw, special=chat and self.eng.dialect.output_specials(think_open, req.get("tools")))
         gone = watch.gone or st.stop == 2
         usage = self._usage(prompt, st)
         complete = st.stop == 1                  # the model ended on its own: not cut at max_new or a stop string
@@ -2235,7 +2411,7 @@ class Handler(BaseHTTPRequestHandler):
             text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open, think_budget=think_budget) if chat else self.eng.generate)(
                 prompt, max_new, on_text, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
                 sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
-                schema=self.schema, special=chat and self.eng.dialect.output_specials(think_open, tools))
+                schema=self.schema, **self._lora_kw, special=chat and self.eng.dialect.output_specials(think_open, tools))
         gone = gone or watch.gone or st.stop == 2
         complete = st.stop == 1                  # the model ended on its own: not cut at max_new or a stop string
         if chat:
@@ -2448,6 +2624,10 @@ def main():
     ap.add_argument("--top-p", type=float, default=None,
                     help="default top-p; Inkling: 1.0, anything else: 0.95")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
+    ap.add_argument("--lora", action="append", default=[], metavar="NAME=PATH[:SCALE]",
+                    help="load a LoRA adapter at start (repeatable, Inkling); requests pick it with \"lora\": NAME or model NAME")
+    ap.add_argument("--lora-default", default=None, metavar="NAME[:SCALE]", help="the adapter of requests that name none")
+    ap.add_argument("--lora-dir", default=None, help="POST /lora-adapters/load reads adapters from this directory only; unset: loading over HTTP is off")
     ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v, NemoChonk: pixtral). Only NemoChonk supports images with --tp 4")
     ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen3.8: DSpine, Inkling: DSpark, Qwen4: experimental DFlash2)")
     ap.add_argument("--check-drafter", action="store_true", help="validate the Qwen4 DFlash2 GGUF and exit before GPU setup")
@@ -2516,6 +2696,24 @@ def main():
         stop_watch()
     if args.mmproj:
         Handler.eng.attach_vision(args.mmproj)
+    for spec in args.lora:
+        name, _, rest = spec.partition("=")
+        path, scale = rest, 1.0
+        if ":" in rest and rest.rsplit(":", 1)[1].replace(".", "", 1).isdigit():
+            path, scale = rest.rsplit(":", 1)[0], float(rest.rsplit(":", 1)[1])
+        try:
+            Handler.eng.lora_load(name, path, scale)
+        except ValueError as e:
+            log("error: --lora %s: %s" % (spec, e))
+            sys.exit(1)
+    args.lora_default_spec, args.lora_default = args.lora_default, None
+    if args.lora_default_spec:
+        n, _, sc_ = args.lora_default_spec.partition(":")
+        if n not in Handler.eng.loras:
+            log("error: --lora-default %s is not a loaded adapter" % n)
+            sys.exit(1)
+        args.lora_default = (n, float(sc_) if sc_ else 1.0)
+        log("lora: requests that name no adapter run %r" % n)
     # Inkling's recommended sampling, applied when the request names nothing. An explicit
     # --temp/--top-p (or a per-request value) always wins.
     if args.temp is None:
