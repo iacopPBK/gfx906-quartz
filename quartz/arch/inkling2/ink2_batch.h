@@ -16,6 +16,7 @@
 struct ink_bstream : qz_bstream {
     bool gok = false;                 // its drafter g holds its last committed row (after its first round)
     std::vector<uint64_t> keys;       // its prompt rows' keys (an image row: its content hash), for the park
+    uint64_t ltag = 0;                // its adapter key tag (its emitted tokens' keys carry it)
     int since = 0;                    // rounds since it last drafted (the planner's probe)
     int qa[32] = {}, qt[32] = {}, qn = 0, qh = 0, sa = 0, st = 0;   // its last rounds' accepted / tested drafts
     double acc() const {              // its per-draft acceptance, a prior of 0.6 over 4 tests
@@ -86,13 +87,13 @@ void ink2_ctx::clear_slot(int sl) {
 // slot sl's sequence into the store: its pages, its conv history and SWA window at f
 bool ink2_ctx::park_slot(int sl, int f, const std::vector<int32_t> & prompt, const std::string & owner, int id,
                          const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
-                         const std::vector<uint64_t> * keys) {
+                         const std::vector<uint64_t> * keys, uint64_t gen_tag) {
     return qz_seq_park(seq, swap_hk, prompt, owner, id, gen, stop, stop_id, can, bs[sl].tab, [&](int i, void * dst) {
         ICHECK(hipSetDevice(qz_dev_of(i)));
         ICHECK(hipMemcpyAsync(dst, E.hist_of(i, sl), hist_bytes(), hipMemcpyDeviceToHost, E.C[i].st));
         win_copy(i, f, (char *) dst + hist_bytes(), qz_seq_store::D2H, E.C[i].st, sl);
         ICHECK(hipStreamSynchronize(E.C[i].st));
-    }, keys);
+    }, keys, gen_tag);
 }
 
 // the hand-off parked after all, as the stream's leave would have
@@ -100,7 +101,7 @@ void ink2_ctx::park_hand() {
     if (!hand.on) return;
     hand.on = false;
     sync2();
-    const bool saved = park_slot(hand.sl, hand.f, hand.prompt, hand.owner, hand.req, hand.gen, 5, 0, true, &hand.pkeys);
+    const bool saved = park_slot(hand.sl, hand.f, hand.prompt, hand.owner, hand.req, hand.gen, 5, 0, true, &hand.pkeys, hand.ltag);
     ICHECK(hipSetDevice(qz_dev_of(0)));
     if (qz_batch_log()) {
         qz_stamp(stderr);
@@ -164,6 +165,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
             return false;
         }
         b.keys = std::move(cap_keys);
+        b.ltag = cur_ltag;
         cap_keys.clear();
         b.pos = r.n_prompt - 1;
         b.anchor = r.prompt[r.n_prompt - 1];
@@ -200,7 +202,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
     static int tv_n[VR_W + 1] = {}, td_n = 0, td_bn = 0;
     const int rows_fixed = qz_env_int("QZ_INK_BROWS", 0);
     const int wmax = std::min(VR_W, qz_env_int("QZ_INK_WMAX", 48));
-    const int RC = wmax > VR ? wmax : rows_cap();       // rows per round at most
+    const int RC_all = wmax > VR ? wmax : rows_cap();   // rows per round at most
     auto rt_seed = [&](int R) { return R <= VR ? RT_SEED[R] : 1.24 + 0.022 * (R - VR); };
     auto tv_est = [&](int R) {
         if (tv_n[R]) return tv_ms[R];
@@ -211,6 +213,11 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
     };
     auto plan = [&](std::vector<ink_bstream *> & L, int * nrow) {
         const int S = (int) L.size();
+        // LoRA: the wide verify (rounds over VR rows) has no adapter path yet, so a round
+        // with a stream on an adapter stays within the multi-stream verify's rows
+        bool lora_any = false;
+        for (int j = 0; j < S; j++) lora_any |= E.sl_lid[L[j]->set + 1] >= 0;
+        const int RC = lora_any ? std::min(RC_all, rows_cap()) : RC_all;
         bool can[VR];
         int cap[VR];
         for (int j = 0; j < S; j++) {
@@ -400,14 +407,15 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
                 hand.sl = s;
                 hand.f = f;
                 hand.keys = b.keys;
-                for (int32_t g : b.gen) hand.keys.push_back((uint64_t) (uint32_t) g);
+                for (int32_t g : b.gen) hand.keys.push_back((uint64_t) (uint32_t) g ^ b.ltag);
+                hand.ltag = b.ltag;
                 hand.prompt = r.prompt;
                 hand.gen = b.gen;
                 hand.pkeys = b.keys;
                 hand.owner = r.owner;
                 return;
             }
-            const bool saved = park_slot(s, f, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id, can, &b.keys);
+            const bool saved = park_slot(s, f, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id, can, &b.keys, b.ltag);
             if (!saved) {
                 qz_stamp(stderr);
                 fprintf(stderr, "qz_sched: batch id %d not parked (claim %d, pos %d): its resume recomputes\n", r.id, f, b.pos);

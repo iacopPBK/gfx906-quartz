@@ -51,6 +51,7 @@ struct appk {
     const char * guv; const __half * gus; const char * dnv; const __half * dns;
     const float * fconv; float * hsf;
     float * tap;                  // DSpark: X after the application's leading xconv (null if none)
+    loraj lr;                     // the slot's LoRA on this application (lr.any 0: none)
 };
 
 // static per card in device memory; the token's tok / pos / tau are kernel arguments
@@ -355,10 +356,123 @@ CYC_NI void c_go_gemv(CK gjob * j, const qz_xpush<QZ_NC> & yp, int tid) {
         const float4 v = *(const float4 *) (tile + tid * 4);
         const int r = (q0 + tid) * 4;
         *(float4 *) (qz_gp(j->y) + r) = v;
-        yp.put4(r, v);
+        if (yp) yp.put4(r, v);
     }
     __syncthreads();
 }
+// LoRA up-projections. A wave takes 4 consecutive rows, 16 lanes per row: lane l sums
+// B[n][k] u[k] for k = l, l + 16, ... (contiguous across the lanes), then a 16-lane
+// butterfly. The same order everywhere, so decode and verify rows match bit for bit.
+CYC_NI float lora_dot16(const float * b, const float * u, int r, int l) {
+    float a = 0.f;
+    for (int k = l; k < r; k += 16) a = fmaf(b[k], u[k], a);
+    a += __shfl_xor(a, 8, 16);
+    a += __shfl_xor(a, 4, 16);
+    a += __shfl_xor(a, 2, 16);
+    a += __shfl_xor(a, 1, 16);
+    return a;
+}
+// q / gate / k / v: y += s B u, row quads g = w0, w0 + ws, ... (w: the grid's wave index)
+CYC_NI void c_lora_b(CK loraj * J, int w0, int ws) {
+    const int lane = threadIdx.x & 63, q = lane >> 4, l = lane & 15;
+    const int nt = J->nb;
+    int tot = 0;
+    for (int t = 0; t < nt; t++) tot += J->b[t].N;          // every N is a multiple of 4
+    for (int g = w0; g * 4 < tot; g += ws) {
+        int t = 0, n = g * 4;
+        while (n >= J->b[t].N) { n -= J->b[t].N; t++; }
+        CK lorab * L = &J->b[t];
+        const int r = L->r;
+        n += q;
+        const float v = lora_dot16(qz_gp(L->B) + (size_t) n * r, qz_gp(L->u), r, l);
+        if (l == 0) qz_gp(L->y)[n] += L->s * v;
+    }
+}
+// attn_output with LoRA: part += s B u on all D rows (B null: no LoRA for this row, the
+// partial as is), and the result to the peer inbox yp in 16-byte stores (lane 0 of each
+// wave writes its 4 rows).
+CYC_NI void c_lora_bo(CK lorab * L, float * part, const qz_xpush<QZ_NC> & yp, int w0, int ws) {
+    const int lane = threadIdx.x & 63, q = lane >> 4, l = lane & 15;
+    const float * B = L->B ? qz_gp(L->B) : nullptr;
+    const float * u = L->u ? qz_gp(L->u) : nullptr;
+    const int r = L->r;
+    const float s = L->s;
+    part = qz_gp(part);
+    for (int g = w0; g < D / 4; g += ws) {
+        const int n = 4 * g + q;
+        float v = part[n];
+        if (B) v += s * lora_dot16(B + (size_t) n * r, u, r, l);
+        const float v1 = __shfl(v, 16), v2 = __shfl(v, 32), v3 = __shfl(v, 48);
+        if (lane == 0) {
+            const float4 o = make_float4(v, v1, v2, v3);
+            if (B) *(float4 *) (part + 4 * g) = o;
+            yp.put4(4 * g, o);
+        }
+    }
+}
+// Expert LoRA (lorax). Decode and verify run these same bodies, so their values match bit
+// for bit. Gate / up delta t = (k, h, j) of the pick slots: dgu[t] = sg B_{e_k,h}[j] . u13[h]
+// (B transposed, so consecutive values read consecutive j).
+CYC_NI void c_lx_gu1(CK lorax * X, const int * sids, int t) {
+    // one value t = (k, h, j), the r terms in order, 8 loads in flight (r % 4 == 0)
+    const int r = X->r, k = t / (2 * FFL), h = (t / FFL) & 1, j = t % FFL;
+    const __half * bb = qz_gp(X->b13) + ((size_t) (sids[k] * 2 + h) * r) * FFL + j;
+    const float * uu = qz_gp(X->u13) + h * r;
+    float a = 0.f;
+    #pragma unroll 1
+    for (int i0 = 0; i0 < r; i0 += 8) {
+        float bv[8], uv[8];
+        #pragma unroll
+        for (int q = 0; q < 8; q++) { const bool in = i0 + q < r; bv[q] = in ? __half2float(bb[(size_t) (i0 + q) * FFL]) : 0.f; uv[q] = in ? uu[i0 + q] : 0.f; }
+        #pragma unroll
+        for (int q = 0; q < 8; q++) if (i0 + q < r) a = fmaf(bv[q], uv[q], a);
+    }
+    qz_gp(X->dgu)[t] = X->sg * a;
+}
+// u2[k][i] = A2_{e_k}[i] . h_k over the card's FFL (w = k r + i), h from the down input planes
+// (code times its 32-group scale): the whole wave, a 64-lane strided sum and an xor butterfly.
+CYC_NI void c_lx_u2(CK lorax * X, const int * sids, const unsigned char * hq, const float * hs, int w) {
+    static_assert(FFL % 64 == 0, "whole 64-lane steps");
+    constexpr int NJ = FFL / 64;
+    const int lane = threadIdx.x & 63, r = X->r, k = w / r, i = w % r;
+    const __half * a = qz_gp(X->a2) + ((size_t) sids[k] * r + i) * FFL;
+    const signed char * q = (const signed char *) qz_gp(hq) + k * FFL;
+    const float * sc = qz_gp(hs) + k * (FFL / 32);
+    float av[NJ], hv[NJ];
+    #pragma unroll
+    for (int m = 0; m < NJ; m++) { const int j = lane + 64 * m; av[m] = __half2float(a[j]); hv[m] = (float) q[j] * sc[j >> 5]; }
+    float acc = 0.f;
+    #pragma unroll
+    for (int m = 0; m < NJ; m++) acc = fmaf(av[m], hv[m], acc);
+    #pragma unroll
+    for (int o = 32; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 64);
+    if (lane == 0) qz_gp(X->u2)[w] = acc;
+}
+// v[i] = sum_k w_k u2[k][i], the picks in order
+CYC_NI float c_lx_v(CK lorax * X, const float * swts, int i) {
+    const float * u2 = qz_gp(X->u2);
+    const int r = X->r;
+    float tot = 0.f;
+    #pragma unroll
+    for (int k = 0; k < NE_USED; k++) tot = fmaf(swts[k], u2[k * r + i], tot);
+    return tot;
+}
+// the down delta of output row n: sd B2[n] . v (v in LDS)
+CYC_NI float c_lx_dn(CK lorax * X, int n, const float * v) {
+    const float * b2 = qz_gp(X->b2) + n;
+    const int r = X->r;
+    float d = 0.f;
+    #pragma unroll 1
+    for (int i0 = 0; i0 < r; i0 += 8) {
+        float bv[8], vv[8];
+        #pragma unroll
+        for (int q = 0; q < 8; q++) { const bool in = i0 + q < r; bv[q] = in ? b2[(size_t) (i0 + q) * D] : 0.f; vv[q] = in ? v[i0 + q] : 0.f; }
+        #pragma unroll
+        for (int q = 0; q < 8; q++) if (i0 + q < r) d = fmaf(bv[q], vv[q], d);
+    }
+    return X->sd * d;
+}
+
 // The vocab GEMV: 32-row units spread over the grid, as d_gemv's rows. Rows < nv are
 // stored with the softcap applied.
 CYC_NI void c_head_gemv(CK gjob * J, int nv, float cap) {
@@ -704,7 +818,8 @@ CYC_NI void c_pick_rank(const float * ps, float scale, int * sids, float * swts,
 // atomics or fences). The remaining 24 groups (384 tasks) spread across all 480 waves.
 constexpr int UP_A = 2, UP_TG = 32 / UP_A;       // activations per task, tasks per quant group
 CYC_NI void c_up_situ_w(const char * wv, const __half * ws, const int * sids, const unsigned char * av, const float * as,
-                        float beta, float lb, float * sv, int * gcnt, unsigned char * hq, float * hs, int tid) {
+                        float beta, float lb, float * sv, int * gcnt, unsigned char * hq, float * hs, int tid,
+                        const float * dgu) {
     asm volatile ("" : "+v"(tid));
     constexpr int NG = NE_USED * (FFL / 32);     // 144 quant groups
     unsigned char * la = (unsigned char *) cyc_lds;
@@ -731,8 +846,13 @@ CYC_NI void c_up_situ_w(const char * wv, const __half * ws, const int * sids, co
                 float acc[1][4];
                 qz_gemv_rows_t<1, 4, 32>(la, ls, D, wv + base * D, ws + base * (D / 32), GUL, gu_row(j0), lane, acc);
                 if (lane == 0) {
-                    lq[h * 32 + w4 * 8 + u * 2]     = situ_v(acc[0][0], acc[0][2], beta, lb);
-                    lq[h * 32 + w4 * 8 + u * 2 + 1] = situ_v(acc[0][1], acc[0][3], beta, lb);
+                    float g0 = acc[0][0], g1 = acc[0][1], u0 = acc[0][2], u1 = acc[0][3];
+                    if (dgu) {                                   // expert LoRA: g += dg, u += dg[FFL]
+                        const float * p = qz_gp(dgu) + k * 2 * FFL + j0;
+                        g0 += p[0]; g1 += p[1]; u0 += p[FFL]; u1 += p[FFL + 1];
+                    }
+                    lq[h * 32 + w4 * 8 + u * 2]     = situ_v(g0, u0, beta, lb);
+                    lq[h * 32 + w4 * 8 + u * 2 + 1] = situ_v(g1, u1, beta, lb);
                 }
             }
         }
@@ -754,10 +874,19 @@ CYC_NI void c_up_situ_w(const char * wv, const __half * ws, const int * sids, co
         const int e = __builtin_amdgcn_readfirstlane(sids[k]);
         const size_t base = (size_t) e * GUL;
         float acc[1][2 * UP_A];
+        float dg[UP_A] = {}, du[UP_A] = {};                 // expert LoRA deltas, loaded before the GEMV
+        if (dgu) {
+            #pragma unroll
+            for (int s = 0; s < UP_A; s++) { const float * p = qz_gp(dgu) + k * 2 * FFL + j0 + s; dg[s] = p[0]; du[s] = p[FFL]; }
+        }
         qz_gemv_rows_t<1, 2 * UP_A, 32>(la, ls, D, wv + base * D, ws + base * (D / 32), GUL, gu_row(j0), lane, acc);
         if (lane == 0) {
             #pragma unroll
-            for (int s = 0; s < UP_A; s++) sv[a0 + s] = situ_v(acc[0][s], acc[0][UP_A + s], beta, lb);
+            for (int s = 0; s < UP_A; s++) {
+                float g = acc[0][s], u = acc[0][UP_A + s];
+                if (dgu) { g += dg[s]; u += du[s]; }
+                sv[a0 + s] = situ_v(g, u, beta, lb);
+            }
             __threadfence();
         }
         int done = 0;
@@ -782,13 +911,19 @@ CYC_NI void c_up_situ_w(const char * wv, const __half * ws, const int * sids, co
 // same k-order fold of wk * acc from LDS.
 constexpr int MD_Q = 16;                         // quads per LDS chunk
 CYC_NI void c_moe_down_q(const char * wv, const __half * ws, const int * sids, const float * swts,
-                         const unsigned char * aq, const float * as, float * y, const qz_xpush<QZ_NC> & yp, int tid, float * lacc) {
+                         const unsigned char * aq, const float * as, float * y, const qz_xpush<QZ_NC> & yp, int tid, float * lacc,
+                         CK lorax * X) {
     static_assert(FFL / 32 <= 32, "one unit per lane");
     asm volatile ("" : "+v"(tid));
     constexpr int NU = FFL / 32, NQ = D / 4;
     y = qz_gp(y);
     const int wave = tid >> 6, lane = tid & 63, h = lane >> 5, l = lane & 31;
     const int q0 = blockIdx.x * NQ / gridDim.x, q1 = (blockIdx.x + 1) * NQ / gridDim.x;
+    __shared__ float lxv[LORA_XRMAX];                      // expert LoRA: v = sum_k w_k u2[k]
+    if (X) {
+        if (tid < X->r) lxv[tid] = c_lx_v(X, swts, tid);
+        __syncthreads();
+    }
     for (int c0 = q0; c0 < q1; c0 += MD_Q) {
         const int nq = min(MD_Q, q1 - c0);
         #pragma unroll 1
@@ -831,6 +966,7 @@ CYC_NI void c_moe_down_q(const char * wv, const __half * ws, const int * sids, c
             float tot = 0.f;
             #pragma unroll
             for (int k = 0; k < NE_USED; k++) tot += swts[k] * lacc[(qd * NE_USED + k) * 4 + s];
+            if (X) tot += c_lx_dn(X, r, lxv);
             y[r] = tot;
             if (yp) yp.put(r, tot);
         }
@@ -904,14 +1040,32 @@ __global__ __launch_bounds__(512) void ink2_cycle(unsigned int * bst, const cyc_
             BAR();
         }
         // ---- attention
-        for (int v = blockIdx.x; v < 2 * e->nga; v += nb) c_gemv2(&e->ga, v, qz_xpush<QZ_NC>{});
+        const int lany = e->lr.any;
+        {
+            const int ng = 2 * e->nga, nl = lany ? 2 * e->lr.nla : 0;
+            for (int v = blockIdx.x; v < ng + nl; v += nb) {
+                if (v < ng) c_gemv2(&e->ga, v, qz_xpush<QZ_NC>{});
+                else c_gemv2(&e->lr.la, v - ng, qz_xpush<QZ_NC>{});       // u = A x
+            }
+        }
         BAR();
+        if (lany) {                                              // QR / GR / KR / VR / RR += s B u
+            if (e->lr.nb) c_lora_b(&e->lr, blockIdx.x * 8 + wave, nb * 8);
+            BAR();
+        }
         for (int v = blockIdx.x; v < HQL * 4 + 2 * HKVL; v += nb) c_head_post(&e->hp, pos, tau, v, tid);
         BAR();
         for (int v = blockIdx.x; v < HKVL * ATT_SPL; v += nb) c_attn(&e->at, pos, v, tid);
         BAR();
         ++xs;
-        c_go_gemv(&e->go.j[0], INK_XDST(A, (size_t) (xs & 1) * D), tid);
+        if (lany) {      // attn_output with LoRA: the partial and u_c, then PART0 += s B u_c and the push
+            c_go_gemv(&e->go.j[0], qz_xpush<QZ_NC>{}, tid);
+            for (int v = blockIdx.x; v < 2 * e->lr.nlo; v += nb) c_gemv2(&e->lr.lo, v, qz_xpush<QZ_NC>{});
+            BAR();
+            c_lora_bo(&e->lr.bo, A.PART0, INK_XDST(A, (size_t) (xs & 1) * D), blockIdx.x * 8 + wave, nb * 8);
+        } else {
+            c_go_gemv(&e->go.j[0], INK_XDST(A, (size_t) (xs & 1) * D), tid);
+        }
         __threadfence_system();
         BAR();
         // ---- P1, chain group 1: the attention sum + conv, the ffn mix (and norm)
@@ -929,14 +1083,25 @@ __global__ __launch_bounds__(512) void ink2_cycle(unsigned int * bst, const cyc_
             BAR();
         }
         // ---- experts
+        const int xany = e->lr.xany, xdbg = xany ? e->lr.x.dbg : 0;
         for (int x = blockIdx.x + nb * wave; x < NE; x += 8 * nb) c_router(A.FN, e->gin, e->pb, A.H, x, lane);   // few waves per block
+        if (xany && !(xdbg & 1)) for (int v = blockIdx.x; v < 2 * e->lr.x.nlx; v += nb) c_gemv2(&e->lr.x.lx, v, qz_xpush<QZ_NC>{});   // u13 = [A1; A3] x
         BAR();
         c_pick_rank(A.H, A.route_scale, sids, swts, tid);
         if (b0 && tid < NE_USED) { qz_gp(A.IDS)[tid] = sids[tid]; qz_gp(A.WTS)[tid] = swts[tid]; }
-        c_up_situ_w(e->guv, e->gus, sids, A.aq3, A.as3, A.beta, A.lb, A.GU, A.gcnt, A.hq, A.hs, tid);
+        if (xany && !(xdbg & 2)) {                               // the picks' gate / up deltas
+            for (int t = blockIdx.x * 512 + tid; t < NE_USED * 2 * FFL; t += nb * 512) c_lx_gu1(&e->lr.x, sids, t);
+            BAR();
+        }
+        c_up_situ_w(e->guv, e->gus, sids, A.aq3, A.as3, A.beta, A.lb, A.GU, A.gcnt, A.hq, A.hs, tid, xany && !(xdbg & 16) ? e->lr.x.dgu : nullptr);
         BAR();
+        if (xany && !(xdbg & 4)) {                               // u2 = A2 h per pick
+            for (int w = blockIdx.x * 8 + wave; w < NE_USED * e->lr.x.r; w += nb * 8) c_lx_u2(&e->lr.x, sids, A.hq, A.hs, w);
+            BAR();
+        }
         ++xs;
-        c_moe_down_q(e->dnv, e->dns, sids, swts, qz_gp(A.hq), qz_gp(A.hs), A.PART1, INK_XDST(A, (size_t) (xs & 1) * D), tid, mdl);
+        c_moe_down_q(e->dnv, e->dns, sids, swts, qz_gp(A.hq), qz_gp(A.hs), A.PART1, INK_XDST(A, (size_t) (xs & 1) * D), tid, mdl,
+                     xany && !(xdbg & 8) ? &e->lr.x : nullptr);
         __threadfence_system();
         BAR();
     }
