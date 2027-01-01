@@ -77,6 +77,19 @@ class Qwen(Case):
         self.assertEqual(self.run_both(self.d, "Uses `foo`§</think>Done.", True), ("Uses `foo`", "Done.", []))
         self.assertEqual(self.run_both(self.d, "```\ncode\n```\n§</think>\n\nDone.", True)[1], "Done.")
 
+    def test_call_inside_open_reasoning(self):
+        # the model calls a tool without closing its reasoning: the reasoning ends at the call
+        t = "I should list the files.\n" + self.CALL % "ls"
+        self.assertEqual(self.run_both(self.d, t, True), ("I should list the files.", "", [("bash", {"command": "ls"})]))
+        # a mention of the tag and a call quoted as code stay reasoning
+        t = "The tag §<tool_call> starts a call.\n§</think>\n\nDone."
+        self.assertEqual(self.run_both(self.d, t, True), ("The tag <tool_call> starts a call.", "Done.", []))
+        t = "The format:\n```xml\n" + self.CALL % "rm x" + "\n```\n§</think>\n\nDone."
+        self.assertEqual(self.run_both(self.d, t, True)[1:], ("Done.", []))
+        # without tools the text is not a call
+        t = "Thinking.\n" + self.CALL % "ls"
+        self.assertEqual(self.run_both(self.d, t, True, tools=None)[1:], ("", []))
+
     def test_close_after_open_backtick(self):
         # taken as quoted, but nothing else ended the reasoning: the answer still comes
         t = "An odd `§</think>\n\nDone.\n" + self.CALL % "ls"
