@@ -53,6 +53,8 @@ struct qz_req {
     std::shared_ptr<const qz_schema_impl> schema;   // null: free text
     int schema_flags = 0;
     std::string owner;              // the prefix-cache owner tag (qz_set_owner's value)
+    int lora = -1;                  // the adapter id (-1: the base model) and its scale
+    float lora_scale = 1.f;
     const int * cb_keep = nullptr; // qz_submit_with_cut, read on the engine thread inside the emit wrapper
     int cut = 0;                   // tokens the callback kept on a clean stop, relative to its final round
     qz_emit_cb cb = nullptr;
@@ -128,6 +130,8 @@ struct qz_sched {
         if (r.smp) { req->smp = *r.smp; req->greedy = false; req->seed0 = r.smp->seed; }
         req->owner = r.owner ? r.owner : "";
         req->cb_keep = keep;
+        req->lora = r.lora1 - 1;
+        req->lora_scale = r.lora1 > 0 ? r.lora_scale : 1.f;
         req->cb = r.cb;
         req->user = r.user;
         req->prompt0 = req->prompt;          // the continuation's base

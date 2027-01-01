@@ -37,6 +37,15 @@ struct vtok {
     int sb[VR + 1]; int ns;
 };
 
+// each row's sequence slot, by value (v_down_dd's expert LoRA)
+struct vrsl { int s[VR]; };
+__device__ __forceinline__ vrsl vrsl_of(const vtok & tv) {
+    vrsl o;
+#pragma unroll
+    for (int r = 0; r < VR; r++) o.s[r] = tv.sl[r];
+    return o;
+}
+
 // The verify arguments: the decode args with tab at the VR-row table, aq3 / hq / ... at
 // row 0, plus the row-replicated buffers.
 struct vargs {
@@ -581,9 +590,23 @@ VR_NI int v_slot(const int * sids, int r, int e) {
 // that picked the expert. A wave owns one (expert, 32-activation quant group) and walks its
 // 32 gate and up row pairs for the T rows at once, weights read once, keeps the SITU
 // values in its LDS tile, then quantizes each picking row's group into its slot.
+// SITU of one gate / up value pair, with row r's expert-LoRA deltas added first when the
+// row has an expert LoRA (decode's c_up_situ_w: g += dg, u += dg[FFL], then SITU)
+VR_NI float v_situ_lx(float gv, float uv, float beta, float lb, const float * dgu0, unsigned xmk, const int * sids,
+                      int r, int e, int rsf, int j) {
+    if (xmk >> r & 1) {
+        // dgu0 stays unmarked (a flat load): through qz_gp the adapter verify faults with an
+        // illegal memory access on its first round (AMD clang 23, 2027-01-01; the address is
+        // in range, the cause in the generated code is not isolated)
+        const float * dg = dgu0 + (size_t) r * rsf + v_slot(sids, r, e) * 2 * FFL + j;
+        gv += dg[0]; uv += dg[FFL];
+    }
+    return situ_v(gv, uv, beta, lb);
+}
 template <int T = VR> VR_NI void v_up_dd(const char * wv, const __half * ws, const int * sids, const vdist & dd,
                    const unsigned char * av0, const float * as0, float beta, float lb,
-                   unsigned char * hq0, float * hs0, int tid, int rs, int rsf, int nr) {
+                   unsigned char * hq0, float * hs0, int tid, int rs, int rsf, int nr,
+                   const float * dgu0 = nullptr, unsigned xmk = 0) {
     asm volatile ("" : "+v"(tid));
     av0 = qz_gp(av0); as0 = qz_gp(as0); hq0 = qz_gp(hq0); hs0 = qz_gp(hs0);
     const int wave = tid >> 6, lane = tid & 63, nw = gridDim.x * 8;
@@ -619,16 +642,87 @@ template <int T = VR> VR_NI void v_up_dd(const char * wv, const __half * ws, con
         for (int a = 0; a < 32; a += 2) {
             v_wload(B, wv, ws, r0 + a + 1, r0 + a + 33, lane);
             float val = v_wdot<T>(A, la, ls, lane, acc), upv = __shfl_down(val, LV, 64);
-            if (wl) lq[vr * 32 + a] = situ_v(val, upv, beta, lb);
+            if (wl) lq[vr * 32 + a] = v_situ_lx(val, upv, beta, lb, dgu0, xmk, sids, vr, e, rsf, g * 32 + a);
             // unconditional on purpose: a conditional reload here miscompiles (NaN)
             v_wload(A, wv, ws, r0 + min(a + 2, 31), r0 + min(a + 2, 31) + 32, lane);
             val = v_wdot<T>(B, la, ls, lane, acc); upv = __shfl_down(val, LV, 64);
-            if (wl) lq[vr * 32 + a + 1] = situ_v(val, upv, beta, lb);
+            if (wl) lq[vr * 32 + a + 1] = v_situ_lx(val, upv, beta, lb, dgu0, xmk, sids, vr, e, rsf, g * 32 + a + 1);
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
         __builtin_amdgcn_wave_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
         // the rows two at a time, one per 32-lane half
+        unsigned rem = mk;
+        while (rem) {                                                       // wave-uniform
+            const int ra = __ffs(rem) - 1;
+            rem &= rem - 1;
+            const int rb = rem ? __ffs(rem) - 1 : -1;
+            if (rb >= 0) rem &= rem - 1;
+            const int r = (lane >> 5) ? rb : ra;
+            if (r >= 0) {                                                   // half-wave uniform
+                const int k = v_slot(sids, r, e);
+                quant32(lq[r * 32 + (lane & 31)], hq0 + (size_t) r * rs + k * FFL, hs0 + (size_t) r * rsf + k * (FFL / 32), g * 32 + (lane & 31));
+            }
+        }
+        __builtin_amdgcn_wave_barrier();                                    // the tile is rewritten by the next group
+    }
+}
+// v_up_dd for rounds with expert-LoRA rows and nr > 2: v_up_dd<4>'s tile, rows in chunks of 4
+// (rows ro .. ro + 3 read from la + ro D), then the quant of every picking row. v_up_dd_r4
+// with the deltas is not exact against the decode (lxchk 2026-12-05), v_up_dd<VR> faults.
+VR_NI void v_up_dd_lx(const char * wv, const __half * ws, const int * sids, const vdist & dd,
+                      const unsigned char * av0, const float * as0, float beta, float lb,
+                      unsigned char * hq0, float * hs0, int tid, int rs, int rsf, int nr,
+                      const float * dgu0, unsigned xmk) {
+    constexpr int T = 4;
+    asm volatile ("" : "+v"(tid));
+    av0 = qz_gp(av0); as0 = qz_gp(as0); hq0 = qz_gp(hq0); hs0 = qz_gp(hs0);
+    const int wave = tid >> 6, lane = tid & 63, nw = gridDim.x * 8;
+    unsigned char * la = (unsigned char *) cyc_lds;                       // [VR][D]
+    float * ls = cyc_lds + VR * D / 4;                                     // [VR][D / 32]
+    __syncthreads();
+    for (int i = tid; i < nr * D / 16; i += 512) {
+        const int r = i / (D / 16), c = i % (D / 16);
+        ((uint4 *) la)[i] = *(const uint4 *) (av0 + (size_t) r * rs + c * 16);
+    }
+    for (int i = tid; i < nr * D / 32; i += 512) {
+        const int r = i / (D / 32), c = i % (D / 32);
+        ls[i] = as0[(size_t) r * rsf + c];
+    }
+    __syncthreads();
+    float * lq = ls + VR * D / 32 + wave * VR * 32;                        // [VR][32] per wave
+    constexpr int NG = FFL / 32;
+    constexpr int LV = 64 / (2 * T);
+    const int kv = v_tsum_k<2 * T>(lane), vq = kv >> 1, vs = kv & 1;
+    #pragma unroll 1
+    for (int gw = blockIdx.x * 8 + wave; gw < dd.nd * NG; gw += nw) {
+        const int u = gw / NG, g = gw % NG;
+        const int e = __builtin_amdgcn_readfirstlane(dd.dex[u]);
+        const unsigned mk = __builtin_amdgcn_readfirstlane(dd.dmk[u]);
+        const size_t r0 = (size_t) e * GUL + (size_t) g * 64;
+        #pragma unroll 1
+        for (int ro = 0; ro < nr; ro += T) {
+            if (!((mk >> ro) & 15u)) continue;                              // wave-uniform
+            const int vr = ro + vq;
+            const bool wl = (lane & (LV - 1)) == 0 && vs == 0 && vr < nr && (mk >> vr & 1);
+            const unsigned char * lar = la + (size_t) ro * D;
+            const float * lsr = ls + ro * (D / 32);
+            v_wbuf A, B;
+            float acc[T][2];
+            v_wload(A, wv, ws, r0, r0 + 32, lane);
+            #pragma unroll 1
+            for (int a = 0; a < 32; a += 2) {
+                v_wload(B, wv, ws, r0 + a + 1, r0 + a + 33, lane);
+                float val = v_wdot<T>(A, lar, lsr, lane, acc), upv = __shfl_down(val, LV, 64);
+                if (wl) lq[vr * 32 + a] = v_situ_lx(val, upv, beta, lb, dgu0, xmk, sids, vr, e, rsf, g * 32 + a);
+                v_wload(A, wv, ws, r0 + min(a + 2, 31), r0 + min(a + 2, 31) + 32, lane);
+                val = v_wdot<T>(B, lar, lsr, lane, acc); upv = __shfl_down(val, LV, 64);
+                if (wl) lq[vr * 32 + a + 1] = v_situ_lx(val, upv, beta, lb, dgu0, xmk, sids, vr, e, rsf, g * 32 + a + 1);
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
         unsigned rem = mk;
         while (rem) {                                                       // wave-uniform
             const int ra = __ffs(rem) - 1;
@@ -650,7 +744,8 @@ template <int T = VR> VR_NI void v_up_dd(const char * wv, const __half * ws, con
 // tail tasks past nw are dynamically work-stolen per wave from ctr.
 VR_NI void v_up_dd_r4(const char * wv, const __half * ws, const int * sids, const vdist & dd,
                       const unsigned char * av0, const float * as0, float beta, float lb,
-                      unsigned char * hq0, float * hs0, unsigned int * ctr, int tid, int rs, int rsf, int nr) {
+                      unsigned char * hq0, float * hs0, unsigned int * ctr, int tid, int rs, int rsf, int nr,
+                      const float * dgu0 = nullptr, unsigned xmk = 0) {
     asm volatile ("" : "+v"(tid));
     av0 = qz_gp(av0); as0 = qz_gp(as0); hq0 = qz_gp(hq0); hs0 = qz_gp(hs0);
     const int wave = tid >> 6, lane = tid & 63, nw = gridDim.x * 8;
@@ -691,10 +786,10 @@ VR_NI void v_up_dd_r4(const char * wv, const __half * ws, const int * sids, cons
                 for (int a = 0; a < 32; a += 2) {
                     v_wload(B, wv, ws, r0 + a + 1, r0 + a + 33, lane);
                     float val = v_wdot_r1(A, la, ls, p0, lane), upv = __shfl_down(val, 32, 64);
-                    if (lane == 0) lq[p0 * 32 + a] = situ_v(val, upv, beta, lb);
+                    if (lane == 0) lq[p0 * 32 + a] = v_situ_lx(val, upv, beta, lb, dgu0, xmk, sids, p0, e, rsf, g * 32 + a);
                     v_wload(A, wv, ws, r0 + min(a + 2, 31), r0 + min(a + 2, 31) + 32, lane);
                     val = v_wdot_r1(B, la, ls, p0, lane); upv = __shfl_down(val, 32, 64);
-                    if (lane == 0) lq[p0 * 32 + a + 1] = situ_v(val, upv, beta, lb);
+                    if (lane == 0) lq[p0 * 32 + a + 1] = v_situ_lx(val, upv, beta, lb, dgu0, xmk, sids, p0, e, rsf, g * 32 + a + 1);
                 }
             } else {
                 constexpr int LV4 = 64 / 8;
@@ -708,10 +803,10 @@ VR_NI void v_up_dd_r4(const char * wv, const __half * ws, const int * sids, cons
                 for (int a = 0; a < 32; a += 2) {
                     v_wload(B, wv, ws, r0 + a + 1, r0 + a + 33, lane);
                     float val = v_wdot_r4(A, la, ls, p0, p1, p2, p3, lane, acc4), upv = __shfl_down(val, LV4, 64);
-                    if (wl4) lq[wr4 * 32 + a] = situ_v(val, upv, beta, lb);
+                    if (wl4) lq[wr4 * 32 + a] = v_situ_lx(val, upv, beta, lb, dgu0, xmk, sids, wr4, e, rsf, g * 32 + a);
                     v_wload(A, wv, ws, r0 + min(a + 2, 31), r0 + min(a + 2, 31) + 32, lane);
                     val = v_wdot_r4(B, la, ls, p0, p1, p2, p3, lane, acc4); upv = __shfl_down(val, LV4, 64);
-                    if (wl4) lq[wr4 * 32 + a + 1] = situ_v(val, upv, beta, lb);
+                    if (wl4) lq[wr4 * 32 + a + 1] = v_situ_lx(val, upv, beta, lb, dgu0, xmk, sids, wr4, e, rsf, g * 32 + a + 1);
                 }
             }
         } while (rem_mk);
@@ -741,12 +836,13 @@ VR_NI void v_up_dd_r4(const char * wv, const __half * ws, const int * sids, cons
 // Each expert's 4 weight rows load once for the rows that picked it, from its own row list,
 // the rows' SITU activations staged in LDS. Then per row the same k-order fold of wk *
 // acc. LDS: lacc [VR][MD_Q][NE_USED][4], then the activations (VER_LDS).
-constexpr int VER_LDS0 = (VR * MD_Q * NE_USED * 4) * 4 + VR * NE_USED * FFL + VR * NE_USED * (FFL / 32) * 4;
+constexpr int VER_LDS0 = (VR * MD_Q * NE_USED * 4) * 4 + VR * NE_USED * FFL + VR * NE_USED * (FFL / 32) * 4
+                         + VR * LORA_XRMAX * 4;                // expert LoRA: each row's v (after the SITU planes)
 // at TP4 the expert slices halve and the decode's (or the attention's) LDS is the larger
 constexpr int VER_LDS = VER_LDS0 > CYC_LDS ? VER_LDS0 : CYC_LDS;
 VR_NI void v_down_dd(const char * wv, const __half * ws, const int * sids, const float * swts, const vdist & dd,
                      const unsigned char * aq0, const float * as0, float * y0, const qz_xpush<QZ_NC> & yp0, int tid, int rs, int rsf, float * lacc,
-                     int nr) {
+                     int nr, const appk * tab = nullptr, vrsl rsl = {}, int napp = 0, int ai = 0, unsigned xmk = 0) {
     static_assert(FFL / 32 <= 32, "one unit per lane");
     asm volatile ("" : "+v"(tid));
     constexpr int NU = FFL / 32, NQ = D / 4, LR = MD_Q * NE_USED * 4;
@@ -754,6 +850,18 @@ VR_NI void v_down_dd(const char * wv, const __half * ws, const int * sids, const
     const int wave = tid >> 6, lane = tid & 63, gq = lane >> 4, l = lane & 15;
     const int q0 = blockIdx.x * NQ / gridDim.x, q1 = (blockIdx.x + 1) * NQ / gridDim.x;
     const int np = (dd.nd + 3) / 4;
+    // expert LoRA: each row's v, in the dynamic LDS after the SITU planes staged below
+    float * const lxv = (float *) ((char *) lacc + (VR * MD_Q * NE_USED * 4) * 4 + VR * NE_USED * FFL + VR * NE_USED * (FFL / 32) * 4);
+    if (xmk) {
+        for (int i = tid; i < VR * LORA_XRMAX; i += 512) {
+            const int r = i / LORA_XRMAX, ii = i % LORA_XRMAX;
+            if (xmk >> r & 1) {
+                CK lorax * X = &VROW(tab, rsl.s[r], r, ai)->lr.x;
+                if (ii < X->r) lxv[i] = c_lx_v(X, swts + r * NE_USED, ii);
+            }
+        }
+        __syncthreads();
+    }
     // the active rows' SITU activations, all NE_USED slots, staged in LDS after the partials
     unsigned char * la = (unsigned char *) (lacc + VR * LR);
     float * ls = (float *) (la + VR * NE_USED * FFL);
@@ -855,6 +963,11 @@ VR_NI void v_down_dd(const char * wv, const __half * ws, const int * sids, const
                 const float4 v = *(const float4 *) (lacc + r * LR + (qd * NE_USED + k) * 4);
                 tot.x += wk * v.x; tot.y += wk * v.y; tot.z += wk * v.z; tot.w += wk * v.w;
             }
+            if (xmk >> r & 1) {                                             // c_moe_down_q's tot += sd B2 v
+                CK lorax * X = &VROW(tab, rsl.s[r], r, ai)->lr.x;
+                const float * v = lxv + r * LORA_XRMAX;
+                tot.x += c_lx_dn(X, row, v); tot.y += c_lx_dn(X, row + 1, v); tot.z += c_lx_dn(X, row + 2, v); tot.w += c_lx_dn(X, row + 3, v);
+            }
             *(float4 *) (y0 + (size_t) r * rsf + row) = tot;
             yp0.put4((size_t) r * D + row, tot);
         }
@@ -940,7 +1053,7 @@ template <int T> VR_NI void v_go_gemv(CK gjob * j, int rs, int rsf, const qz_xpu
         const float4 v = *(const float4 *) (tile + t * nq * 4 + q * 4);
         const int r = (q0 + q) * 4;
         *(float4 *) (qz_gp(j->y) + (size_t) t * rsf + r) = v;
-        yp0.put4((size_t) t * D + r, v);
+        if (yp0) yp0.put4((size_t) t * D + r, v);
     }
     __syncthreads();
 }
@@ -1173,6 +1286,74 @@ static __global__ void k_vcommit_ms(float * hist0, const float * uh, vcommit_ms 
 // ink2_cycle's blocks 0 .. CG - 1 in the same order. Then the grid's phases for all VR
 // rows: the qkv and out GEMVs, the head posts, the attention, the router, the experts. One
 // TP2 flag per exchange, rows at the disjoint inbox region 2 D + (parity * VR + r) D.
+// LoRA B for the nr rows at once (every row on the same adapter and scale): c_lora_b's /
+// c_lora_bo's quads and lora_dot16's order per row, B loaded once for the rows.
+VR_NI void v_lora_b(CK loraj * J, int rsf, int w0, int ws, int nr) {
+    const int lane = threadIdx.x & 63, q = lane >> 4, l = lane & 15;
+    const int nt = J->nb;
+    int tot = 0;
+    for (int t = 0; t < nt; t++) tot += J->b[t].N;
+    for (int g = w0; g * 4 < tot; g += ws) {
+        int t = 0, n = g * 4;
+        while (n >= J->b[t].N) { n -= J->b[t].N; t++; }
+        CK lorab * L = &J->b[t];
+        const int r = L->r;
+        const float s = L->s;
+        n += q;
+        const float * B = qz_gp(L->B) + (size_t) n * r;
+        const float * u0 = qz_gp(L->u);
+        float * y0 = qz_gp(L->y);
+        float bv[LORA_RMAX / 16];
+        #pragma unroll
+        for (int i = 0; i < LORA_RMAX / 16; i++) { const int k = l + 16 * i; bv[i] = k < r ? B[k] : 0.f; }
+        float o[VR];
+        #pragma unroll
+        for (int vr = 0; vr < VR; vr++) {
+            const float * u = u0 + (size_t) vr * rsf;
+            float a = 0.f;
+            #pragma unroll
+            for (int i = 0; i < LORA_RMAX / 16; i++) { const int k = l + 16 * i; if (k < r) a = fmaf(bv[i], u[k], a); }
+            a += __shfl_xor(a, 8, 16); a += __shfl_xor(a, 4, 16); a += __shfl_xor(a, 2, 16); a += __shfl_xor(a, 1, 16);
+            o[vr] = a;
+        }
+        if (l == 0)
+            #pragma unroll
+            for (int vr = 0; vr < VR; vr++) if (vr < nr) y0[(size_t) vr * rsf + n] += s * o[vr];
+    }
+}
+VR_NI void v_lora_bo(CK lorab * L, float * part0, int rsf, const qz_xpush<QZ_NC> & yp, int w0, int ws, int nr) {
+    const int lane = threadIdx.x & 63, q = lane >> 4, l = lane & 15;
+    const float * B = qz_gp(L->B);
+    const float * u0 = qz_gp(L->u);
+    const int r = L->r;
+    const float s = L->s;
+    part0 = qz_gp(part0);
+    for (int g = w0; g < D / 4; g += ws) {
+        const int n = 4 * g + q;
+        float bv[LORA_RMAX / 16];
+        #pragma unroll
+        for (int i = 0; i < LORA_RMAX / 16; i++) { const int k = l + 16 * i; bv[i] = k < r ? B[(size_t) n * r + k] : 0.f; }
+        #pragma unroll
+        for (int vr = 0; vr < VR; vr++) {
+            if (vr >= nr) break;
+            const float * u = u0 + (size_t) vr * rsf;
+            float * part = part0 + (size_t) vr * rsf;
+            float a = 0.f;
+            #pragma unroll
+            for (int i = 0; i < LORA_RMAX / 16; i++) { const int k = l + 16 * i; if (k < r) a = fmaf(bv[i], u[k], a); }
+            a += __shfl_xor(a, 8, 16); a += __shfl_xor(a, 4, 16); a += __shfl_xor(a, 2, 16); a += __shfl_xor(a, 1, 16);
+            float v = part[n];
+            v += s * a;
+            const float v1 = __shfl(v, 16), v2 = __shfl(v, 32), v3 = __shfl(v, 48);
+            if (lane == 0) {
+                const float4 o = make_float4(v, v1, v2, v3);
+                *(float4 *) (part + 4 * g) = o;
+                yp.put4((size_t) vr * D + 4 * g, o);
+            }
+        }
+    }
+}
+
 // f(std::integral_constant<int, T>) with T = 2, 4 or 8 rows, the fewest that cover the
 // nr active rows: the dense GEMVs cost per row, so a short verify runs the short body
 template <class F> VR_NI void v_by_rows(int nr, F f) {
@@ -1180,6 +1361,61 @@ template <class F> VR_NI void v_by_rows(int nr, F f) {
     else if (nr <= 4) f(std::integral_constant<int, 4>{});
     else f(std::integral_constant<int, VR>{});
 }
+// The attention LoRA steps of the verify, out of line: inlined, they change the kernel's
+// register allocation enough to break it (garbage logits even with no adapter row, 2026-12-04),
+// so the kernel only calls them, inside branches that rounds without an adapter never take.
+// VL_U: at most this many half-group units per row (5 targets, rank <= 128).
+constexpr int VL_U = 2 * (LORA_RMAX / 32) * 5;
+// u = A x per row (c_gemv2, decode's GEMV): the input targets, or attn_output's (out)
+__device__ __noinline__ void v_lora_u(const appk * tab, vrsl rsl, int nr, int ai, int napp, bool out) {
+    const int nb = gridDim.x;
+    for (int v = blockIdx.x; v < nr * VL_U; v += nb) {
+        const int r = v / VL_U, h = v % VL_U;
+        CK appk * q = VROW(tab, rsl.s[r], r, ai);
+        if (!out && h < 2 * q->lr.nla) c_gemv2(&q->lr.la, h, qz_xpush<QZ_NC>{});
+        if (out && h < 2 * q->lr.nlo) c_gemv2(&q->lr.lo, h, qz_xpush<QZ_NC>{});
+    }
+}
+// QR / GR / KR / VR / RR += s B u: rows on one adapter and scale run B once for all rows
+__device__ __noinline__ void v_lora_bin(const appk * tab, vrsl rsl, int nr, int ai, int napp, int rsf) {
+    const int wave = threadIdx.x >> 6, nb = gridDim.x;
+    CK appk * l0 = VROW(tab, rsl.s[0], 0, ai);
+    bool same = l0->lr.nla > 0;
+    for (int r = 1; r < nr; r++) {
+        CK appk * q = VROW(tab, rsl.s[r], r, ai);
+        same = same && q->lr.nla == l0->lr.nla && q->lr.la.j[0].wv == l0->lr.la.j[0].wv && q->lr.nb == l0->lr.nb && q->lr.b[0].s == l0->lr.b[0].s;
+    }
+    if (same) v_lora_b(&l0->lr, rsf, blockIdx.x * 8 + wave, nb * 8, nr);
+    else
+        for (int r = 0; r < nr; r++) {
+            CK appk * q = VROW(tab, rsl.s[r], r, ai);
+            if (q->lr.nb) c_lora_b(&q->lr, blockIdx.x * 8 + wave, nb * 8);
+        }
+}
+// attn_output: PART0 row r += s B u_c, then the row's push (yp: row 0's destination)
+__device__ __noinline__ void v_lora_bout(const appk * tab, vrsl rsl, int nr, int ai, int napp, int rs, int rsf,
+                                         float * part0, qz_xpush<QZ_NC> yp) {
+    const int wave = threadIdx.x >> 6, nb = gridDim.x;
+    CK appk * l0 = VROW(tab, rsl.s[0], 0, ai);
+    bool same = l0->lr.nlo > 0;
+    for (int r = 1; r < nr; r++) {
+        CK appk * q = VROW(tab, rsl.s[r], r, ai);
+        same = same && q->lr.nlo == l0->lr.nlo && q->lr.lo.j[0].wv == l0->lr.lo.j[0].wv && q->lr.bo.s == l0->lr.bo.s;
+    }
+    if (same) v_lora_bo(&l0->lr.bo, part0, rsf, yp, blockIdx.x * 8 + wave, nb * 8, nr);
+    else
+        for (int r = 0; r < nr; r++) {
+            qz_xpush<QZ_NC> y = yp;
+            for (int k = 0; k < QZ_NC - 1; k++) y.p[k] += (size_t) r * D;
+            c_lora_bo(&VROW(tab, rsl.s[r], r, ai)->lr.bo, (float *) ((char *) part0 + (size_t) r * rs), y, blockIdx.x * 8 + wave, nb * 8);
+        }
+}
+
+// LORA: the kernel with the adapter steps. Two instantiations because the adapter code
+// changes the register allocation of this kernel enough to miscompile it (spills 64 -> 94
+// VGPR, 236 -> 335 SGPR; the no-adapter rounds then produced garbage logits, 2026-12-04):
+// <false> is upstream's kernel exactly, <true> runs only rounds with an adapter row.
+template <bool LORA>
 __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const vargs * Vg, vtok tv, int head, int nr_) {
     __shared__ int sids[VR * NE_USED];
     __shared__ float swts[VR * NE_USED];
@@ -1255,7 +1491,17 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
         }
         // ---- attention: the qkv GEMVs, the head posts with the cache rows, the attention
         v_by_rows(nr, [&](auto t) { v_ga_gemv<VG_S, decltype(t)::value>(&e0->ga, e0->nga, rs, rsf, tid); });
+        // LoRA: each row's own table entry (the rows of a multi-stream round are different
+        // sequences, so different adapters); lany reads only the tables, so every block takes
+        // the same branches (the grid barrier count stays uniform)
+        int lany = 0;
+        if constexpr (LORA) for (int r = 0; r < nr; r++) lany |= VROW(Av.tab, tv.sl[r], r, ai)->lr.any;
+        if (lany) v_lora_u((const appk *) Av.tab, vrsl_of(tv), nr, ai, napp, false);
         cyc_barrier(vbst, ++kb);
+        if (lany) {
+            v_lora_bin((const appk *) Av.tab, vrsl_of(tv), nr, ai, napp, rsf);
+            cyc_barrier(vbst, ++kb);
+        }
         {
             // a block's nper units are of one kind (q / k / v): TP4's 6 q / 2 k / 2 v units allow 2
             constexpr int NPMAX = HQL % 4 == 0 && HKVL % 4 == 0 ? 4 : HQL % 2 == 0 && HKVL % 2 == 0 ? 2 : 1;
@@ -1280,9 +1526,16 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
         for (int u = blockIdx.x; u < nr * HKVL; u += nb) v_attn_b((CK appk *) Av.tab, napp, ai, u, Vq->ws, tid, nr);
         cyc_barrier(vbst, ++kb);
         ++xs;
-        v_by_rows(nr, [&](auto t) {
-            v_go_gemv<decltype(t)::value>(&e0->go.j[0], rs, rsf, INK_XDST(Av, 2 * D + (size_t) (xs & 1) * VR * D), tid);
-        });
+        {   // attn_output; with a LoRA row the push waits for PART0 += s B u_c (v_lora_bout)
+            const qz_xpush<QZ_NC> yd = INK_XDST(Av, 2 * D + (size_t) (xs & 1) * VR * D);
+            const qz_xpush<QZ_NC> yg = lany ? qz_xpush<QZ_NC>{} : yd;
+            v_by_rows(nr, [&](auto t) { v_go_gemv<decltype(t)::value>(&e0->go.j[0], rs, rsf, yg, tid); });
+            if (lany) {
+                v_lora_u((const appk *) Av.tab, vrsl_of(tv), nr, ai, napp, true);
+                cyc_barrier(vbst, ++kb);
+                v_lora_bout((const appk *) Av.tab, vrsl_of(tv), nr, ai, napp, rs, rsf, (float *) Av.PART0, yd);
+            }
+        }
         __threadfence_system();
         cyc_barrier(vbst, ++kb);
         // ---- P1, the row's chain group: the attention sum and conv, the ffn mix and norm
@@ -1302,9 +1555,19 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
             cyc_barrier(vbst, ++kb);
         }
         // ---- the experts: the router, the pick, gate | up + SITU, the down sum
+        constexpr int VX_U = 2 * (2 * LORA_XRMAX / 32);                    // u13 half-group units per row
+        unsigned xmk = 0;                                                    // the rows with an expert LoRA
+        if constexpr (LORA) for (int r = 0; r < nr; r++) xmk |= (unsigned) (VROW(Av.tab, tv.sl[r], r, ai)->lr.x.on != 0) << r;
         v_by_rows(nr, [&](auto t) {
             for (int ex = blockIdx.x * 8 + wave; ex < NE; ex += 8 * nb) v_router<decltype(t)::value>(Av.FN, e0->gin, e0->pb, Av.H, rs, ex, lane);
         });
+        if (xmk)                                                             // u13 = [A1; A3] x per LoRA row
+            for (int v = blockIdx.x; v < nr * VX_U; v += nb) {
+                const int r = v / VX_U, h = v % VX_U;
+                if (!(xmk >> r & 1)) continue;
+                CK appk * q = VROW(Av.tab, tv.sl[r], r, ai);
+                if (h < 2 * q->lr.x.nlx) c_gemv2(&q->lr.x.lx, h, qz_xpush<QZ_NC>{});
+            }
         cyc_barrier(vbst, ++kb);
         v_pick_w(Av.H, rsf, Av.route_scale, sids, swts, tid, nr);
         if (b0 && tid < VR * NE_USED && tid / NE_USED < nr) {
@@ -1313,12 +1576,39 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
             ((float *) ((char *) Av.WTS + (size_t) r * rs))[k] = swts[tid];
         }
         v_distinct(sids, dd, tid, nr);
-        if (nr <= 2) v_up_dd<2>(e0->guv, e0->gus, sids, dd, Av.aq3, Av.as3, Av.beta, Av.lb, Av.hq, Av.hs, tid, rs, rsf, nr);
-        else v_up_dd_r4(e0->guv, e0->gus, sids, dd, Av.aq3, Av.as3, Av.beta, Av.lb, Av.hq, Av.hs, vbst + VBS_DYN + ai, tid, rs, rsf, nr);
+        if (xmk) {                                                           // each LoRA row's gate / up deltas
+            constexpr int NT = NE_USED * 2 * FFL;
+            for (int t = blockIdx.x * 512 + tid; t < nr * NT; t += nb * 512) {
+                const int r = t / NT;
+                if (xmk >> r & 1) c_lx_gu1(&VROW(Av.tab, tv.sl[r], r, ai)->lr.x, sids + r * NE_USED, t % NT);
+            }
+            cyc_barrier(vbst, ++kb);
+        }
+        {
+            const float * dgu0 = xmk ? e0->lr.x.dgu : nullptr;               // row 0's; rows add r * rsf
+            // expert-LoRA rows: v_up_dd<T> only. v_up_dd_r4 with the deltas is not exact against the
+            // decode (lxchk, 2026-12-05: rounds of 3+ rows differ, 2-row rounds match bit for bit)
+            if (nr <= 2) v_up_dd<2>(e0->guv, e0->gus, sids, dd, Av.aq3, Av.as3, Av.beta, Av.lb, Av.hq, Av.hs, tid, rs, rsf, nr, dgu0, xmk);
+            else if (xmk) v_up_dd_lx(e0->guv, e0->gus, sids, dd, Av.aq3, Av.as3, Av.beta, Av.lb, Av.hq, Av.hs, tid, rs, rsf, nr, dgu0, xmk);
+            else v_up_dd_r4(e0->guv, e0->gus, sids, dd, Av.aq3, Av.as3, Av.beta, Av.lb, Av.hq, Av.hs, vbst + VBS_DYN + ai, tid, rs, rsf, nr,
+                            dgu0, xmk);
+        }
         cyc_barrier(vbst, ++kb);
+        if (xmk) {                                                           // each LoRA row's u2 = A2 h per pick
+            constexpr int NW = NE_USED * LORA_XRMAX;
+            for (int w = blockIdx.x * 8 + wave; w < nr * NW; w += nb * 8) {
+                const int r = w / NW, u = w % NW;
+                if (!(xmk >> r & 1)) continue;
+                CK appk * q = VROW(Av.tab, tv.sl[r], r, ai);
+                if (u < NE_USED * q->lr.x.r)
+                    c_lx_u2(&q->lr.x, sids + r * NE_USED, (const unsigned char *) Av.hq + (size_t) r * rs,
+                            (const float *) ((const char *) Av.hs + (size_t) r * rs), u);
+            }
+            cyc_barrier(vbst, ++kb);
+        }
         ++xs;
         v_down_dd(e0->dnv, e0->dns, sids, swts, dd, Av.hq, Av.hs, Av.PART1, INK_XDST(Av, 2 * D + (size_t) (xs & 1) * VR * D),
-                  tid, rs, rsf, cyc_lds, nr);
+                  tid, rs, rsf, cyc_lds, nr, (const appk *) Av.tab, vrsl_of(tv), napp, ai, xmk);
         __threadfence_system();
         cyc_barrier(vbst, ++kb);
     }

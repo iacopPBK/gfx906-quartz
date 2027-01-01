@@ -26,6 +26,7 @@ namespace ink2 {
 #include "ink2_kernels.h"
 #include "ink2_cycle.h"
 #include "ink2_engine.h"
+#include "ink2_lora.h"
 #include "ink2_prefill.h"
 #include "ink2_wide.h"
 #include "ink2_dspark.h"
@@ -97,6 +98,9 @@ struct ink2_ctx : qz_ctx {
     float * img_dev[QZ_NC] = {};
     size_t img_cap = 0;
 
+    ink2_loras LR{E};
+    int lora_load(const char * path, float scale) override { return LR.lora_load(path, scale); }
+    int lora_unload(int id) override { return LR.lora_unload(id); }
     ~ink2_ctx() override { EW.free_all(); DSB.free_all(); if (vis) inkling2v::qz_vision_free(vis); }   // remaining device memory is freed at exit
     int vision_attach(const char * mmproj) override {
         if (vis) return -1;
@@ -223,6 +227,7 @@ struct ink2_ctx : qz_ctx {
     bslot bs[INK_SLOTS + 1];          // 1 .. E.nslot; 0 is the live sequence's
     int ms_cap = -1;                  // >= 0: generate stops after the prefill and takes into batch slot ms_cap
     std::vector<uint64_t> cap_keys;   // that enter's prompt row keys (an image row: its content hash), for the park
+    uint64_t cur_ltag = 0;            // the running request's adapter key tag (ink2_ltag): every key it adds carries it
     // the batch's last stream kept its slot to decode on alone (ink2_batch.h): its
     // continuation's prefill adopts the slot as the live state (pcache hooks::adopt); any
     // other run first parks it as the stream's leave would have
@@ -233,10 +238,11 @@ struct ink2_ctx : qz_ctx {
         std::vector<int32_t> prompt, gen;     // for the park
         std::vector<uint64_t> pkeys;
         std::string owner;
+        uint64_t ltag = 0;                    // its adapter key tag (gen keys)
     } hand;
     bool park_slot(int sl, int f, const std::vector<int32_t> & prompt, const std::string & owner, int id,
                    const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
-                   const std::vector<uint64_t> * keys);
+                   const std::vector<uint64_t> * keys, uint64_t gen_tag);
     void park_hand();
     bool adopt_hand(const std::vector<uint64_t> & k, int P);
     bool enter_aborted() const { return enter_abort && enter_abort->load(); }   // a batch joiner's own abort
@@ -526,6 +532,13 @@ struct ink2_ctx : qz_ctx {
             if (!image_rows(prompt, n_prompt, images, n_images, irow, keys)) { st.stop = -1; return fin(-1); }
             EPF.irow = irow.data(); for (int c = 0; c < QZ_NC; c++) EPF.img[c] = img_dev[c];
         }
+        // the request's adapter: its keys carry the tag (a history cached under another
+        // adapter never matches), the live sequence's tables run it
+        const int lid = lora_req >= 0 && lora_req < (int) E.loras.size() && E.loras[lora_req] ? lora_req : -1;
+        const float ls = lid >= 0 ? lora_scale_req : 1.f;
+        const uint64_t ltg = ink2_ltag(lid, ls);
+        if (ltg) for (uint64_t & k : keys) k ^= ltg;
+        cur_ltag = ltg;
         struct unset { ink2_pf & f; ~unset() { f.irow = nullptr; } } un{EPF};
         // the resident sequence into the store before its rows are overwritten, then the
         // resets, the request's owner tag and the deepest stored history back if it
@@ -533,6 +546,7 @@ struct ink2_ctx : qz_ctx {
         if (hand.on && (hand.req != req_id || ms_cap >= 0 || hand.f != n_prompt - 1 || hand.keys != keys)) park_hand();
         qz_seq_begin(seq, pc, swap_hk, res, keys, req_id);
         qz_seq_enter(seq, pc, swap_hk, keys, n_prompt, owner_req);
+        E.set_lora(0, lid, ls);   // the live sequence's tables run the request's adapter
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
         if (start < 0) {   // an abort or a yield is not a failure: the cache kept what was written
             st.stop = abort_flag || enter_aborted() ? 2 : yfl->load() ? 5 : -1;
@@ -549,6 +563,7 @@ struct ink2_ctx : qz_ctx {
             if (!step_last) { st.stop = -1; return fin(-1); }   // the batch computes row P - 1
             cap_keys = keys;
             take_slot(ms_cap + 1, prompt, n_prompt);
+            E.set_lora(ms_cap + 1, lid, ls);
             st.prefill_cycles = n_prompt - start;
             return fin(0);
         }
@@ -613,12 +628,28 @@ struct ink2_ctx : qz_ctx {
         static const int sw_win = qz_env_int("QZ_SW_WIN", 24);
         static const int SW_PROBE = qz_env_int("QZ_SW_PROBE", 64);
         static const double SW_MARGIN = qz_env_f("QZ_SW_MARGIN", 0.82);
-        static qz_depth_cache step_cache{0.0, -(1 << 30), 2048}; // plain step time (EMA) at pos
         constexpr int SW_MEAS = 6, SW_REMEAS = 2048, SW_CAP = 2048;
+        // per adapter (-1: base): the plain step and the round times differ by adapter (an
+        // adapter round costs ~1.6x a base one, its plain step ~1.2x), so each keeps its own
+        // timings; and the probe length carries over to its next request (capped at
+        // SW_CARRY), so a prose-heavy adapter does not pay the losing windows again each request
+        struct sw_mem {
+            qz_depth_cache step{0.0, -(1 << 30), 2048};
+            double rt_ms[VR + 1] = {};
+            int rt_n[VR + 1] = {};
+            int rt_pos = -(1 << 30);
+            int probe = 0, nsw = 0;
+        };
+        static std::unordered_map<int, sw_mem> swm;
+        static const int SW_CARRY = qz_env_int("QZ_SW_CARRY", 128);
+        sw_mem & swk = swm[lid];
+        qz_depth_cache & step_cache = swk.step;                  // plain step time (EMA) at pos
         bool spec = true, meas = false;
         int plain_left = 0, ntok_plain = 0;
         qz_probe prb;
         prb.reset(SW_PROBE, SW_CAP, 4);
+        // the carried length is the request's first probe: next() doubles cur on a relapse
+        if (SW_CARRY > 0 && swk.nsw) { prb.cur = std::max(SW_PROBE, std::min(swk.probe, SW_CARRY) / 2); prb.nsw = 1; }
         double meas_buf[SW_MEAS] = {};
         int meas_n = 0;
         // Adaptive verify width. A round of n rows (the anchor and n - 1 drafts) emits
@@ -635,9 +666,9 @@ struct ink2_ctx : qz_ctx {
         // card with fewer than VR * CG blocks (a virtual card: 30) caps the rows
         const int rows_cap = ink2_ctx::rows_cap();
         static constexpr double RT_SEED[VR + 1] = { 0.0, 0.0, 0.51, 0.61, 0.66, 0.84, 0.90, 0.95, 1.00 };
-        static double rt_ms[VR + 1] = {0};               // per n round time (ms), across requests
-        static int rt_n[VR + 1] = {0};                   // its samples
-        static int rt_pos = -(1 << 30);                  // position of the current rt_ms table
+        double (&rt_ms)[VR + 1] = swk.rt_ms;             // per n round time (ms), across requests
+        int (&rt_n)[VR + 1] = swk.rt_n;                  // its samples
+        int & rt_pos = swk.rt_pos;                       // position of the current rt_ms table
         if (std::abs(pos - rt_pos) > SW_REMEAS) {
             for (int n = 0; n <= VR; n++) { rt_ms[n] = 0.0; rt_n[n] = 0; }
             rt_pos = pos;
@@ -823,7 +854,56 @@ struct ink2_ctx : qz_ctx {
                 }
                 mk.banc = mk.bref[mk.bi]; mk.bi++; mk.bpos++;
             }
+            // QZ_LXCHK=N (debug): in the first N adapter rounds, a decode step of the anchor before the
+            // verify, then row 0 against it: the last layer's LoRA scratch per segment, the top-K
+            static const int lxchk = qz_env_int("QZ_LXCHK", 0);
+            static int lx_n = 0;
+            const bool lxdo = lxchk && lx_n < lxchk;
+            constexpr size_t LUN = LORA_NT * LORA_RMAX + (2 + NE_USED) * LORA_XRMAX + NE_USED * 2 * FFL;
+            std::vector<float> lxa[QZ_NC];
+            std::vector<float2> lxt[QZ_NC];
             E.verify(toks, pos, nr);
+            if (lxdo) {           // verify first: its rows commit later, so the step sees the same history
+                std::vector<float> vb[QZ_NC];
+                std::vector<float2> vt[QZ_NC];
+                for (int c = 0; c < QZ_NC; c++) {
+                    ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipDeviceSynchronize());
+                    vb[c].resize(LUN);
+                    ICHECK(hipMemcpy(vb[c].data(), E.C[c].LU, LUN * 4, hipMemcpyDeviceToHost));
+                    vt[c].assign(E.vtkp[c], E.vtkp[c] + (size_t) QZ_TOPK_NB * QZ_TOPK);
+                }
+                E.step(anc, pos, true);
+                for (int c = 0; c < QZ_NC; c++) {
+                    ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipDeviceSynchronize());
+                    lxa[c].resize(LUN);
+                    ICHECK(hipMemcpy(lxa[c].data(), E.C[c].LU, LUN * 4, hipMemcpyDeviceToHost));
+                    lxt[c] = E.tkh[c];
+                }
+                lx_n++;
+                const size_t seg[5] = {0, LORA_NT * LORA_RMAX, LORA_NT * LORA_RMAX + 2 * LORA_XRMAX,
+                                       LORA_NT * LORA_RMAX + (2 + NE_USED) * LORA_XRMAX, LUN};
+                const char * nm[4] = {"u", "u13", "u2", "dgu"};
+                const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
+                for (int c = 0; c < QZ_NC; c++) {
+                    const std::vector<float> & b = vb[c];
+                    std::string out;
+                    for (int g = 0; g < 4; g++) {
+                        double d = 0; size_t nd = 0;
+                        for (size_t i = seg[g]; i < seg[g + 1]; i++) { const double x = std::fabs((double) b[i] - lxa[c][i]); if (x > 0) nd++; d = std::max(d, x); }
+                        char t[96]; snprintf(t, sizeof t, " %s %zu diff (max %.3g)", nm[g], nd, d); out += t;
+                    }
+                    std::unordered_map<int, float> w;
+                    for (size_t i = 0; i < rb; i++) { int id; memcpy(&id, &lxt[c][i].y, 4); if (id >= 0) w[id] = lxt[c][i].x; }
+                    double d = 0; int miss = 0;
+                    for (size_t i = 0; i < rb; i++) {
+                        int id; memcpy(&id, &vt[c][i].y, 4);
+                        if (id < 0) continue;
+                        auto it = w.find(id);
+                        if (it == w.end()) miss++; else d = std::max(d, (double) std::fabs(it->second - vt[c][i].x));
+                    }
+                    fprintf(stderr, "lxchk: lid %d pos %d nr %d card %d:%s | top-K logit diff %.3g, %d missing\n", E.sl_lid[0], pos, nr, c, out.c_str(), d, miss);
+                }
+            }
             if (mk_run && mk.wide) {
                 const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
                 for (int r = 0; r < nr; r++) {
@@ -957,8 +1037,8 @@ struct ink2_ctx : qz_ctx {
                     E.commit(s - pend_pos);
                     if (ds_on) DS.fill(E.vtap, 4 * D, pend_pos, s - pend_pos);
                 }
-                for (int32_t t : gen) pc.keys.push_back((uint64_t) (uint32_t) t);
-                if (st.stop == 1) pc.keys.push_back((uint64_t) (uint32_t) stop_tok);
+                for (int32_t t : gen) pc.keys.push_back((uint64_t) (uint32_t) t ^ cur_ltag);
+                if (st.stop == 1) pc.keys.push_back((uint64_t) (uint32_t) stop_tok ^ cur_ltag);
                 pc.take(s);
                 return true;
             };
@@ -977,6 +1057,10 @@ struct ink2_ctx : qz_ctx {
         }
         if (dsr && sw_on && ntok_plain)
             fprintf(stderr, "switch: %d, %d tokens plain (%.2f ms/step)\n", prb.nsw, ntok_plain, step_cache.val);
+        if (dsr && sw_on && st.n_gen >= sw_win) {     // carry the probe to this adapter's next request
+            if (ntok_plain) { swk.probe = prb.cur; swk.nsw = 1; }
+            else if ((swk.probe /= 2) < SW_PROBE) swk.nsw = 0;   // all rounds: the memory fades
+        }
         st.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
         if (qz_rlog_on()) qz_rlog_end(st.n_gen, st.decode_ms, st.stop);
         return fin(0);

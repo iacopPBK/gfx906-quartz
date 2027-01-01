@@ -21,6 +21,7 @@ nothing beyond the standard library.
     python3 tests/python/smoke_cpu.py       # the cpu block: a delta over two /proc/stat reads
 
     python3 tests/python/test_schema.py     # response_format: what reaches the engine, and every 400
+    python3 tests/python/test_lora.py       # LoRA adapters: which one a request runs, where a load may read
 
     node    tests/node/sse_node_test.mjs      # the page's stream parser, on byte streams cut at hostile boundaries
     node    tests/node/monitor_node_test.mjs  # the monitor's shaping functions, on recorded and synthetic answers

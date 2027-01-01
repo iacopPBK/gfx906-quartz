@@ -274,6 +274,43 @@ static __global__ __launch_bounds__(256) void k_norm_quant(njobs J, float eps) {
 // yp, when given, takes a second copy of the outputs for the TP2 peer inbox.
 struct gjob { const char * wv; const __half * ws; const unsigned char * av; const float * as; float * y; int N, K, g1; };
 struct gjobs { gjob j[8]; int n; };
+
+// ---- LoRA (one adapter per sequence slot): W x + s B (A x) on attn_q / gate / k / v and
+// attn_output. A [r][K] is a Q8 GEMV job on the layer's own input planes (u = A x, r rows);
+// B [N][r] is f32 and adds s B u to the projection's raw output. On this card, q / gate / k
+// / v have the card's rows of B (A whole); attn_output has the card's contraction half of
+// A (u is partial) and all of B, so s B u adds to the partial sum before the exchange.
+constexpr int LORA_RMAX = 128;              // attention rank limit (u is LORA_NT * LORA_RMAX floats)
+constexpr int LORA_NT = 6;                  // q, gate, k, v, out, rel (target ids; out stays 4)
+constexpr int LORA_XRMAX = 64;              // expert rank limit
+struct lorab { const float * B; const float * u; float * y; int N, r; float s; };
+// Expert LoRA (the routed experts' gate / up / down), per application:
+//   gate_j += s B1_e[j] . (A1 x), up_j += s B3_e[j] . (A3 x)   (A1 / A3 shared over experts)
+//   down   += s B2 . sum_k w_k (A2_{e_k} h_k)                    (B2 shared over experts)
+// On this card: B1 / B3 have the card's FFL rows and A2 the card's FFL contraction, so the
+// down term is a partial like the down sum itself. B1 / B3 / A2 are f16 times a power-of-2
+// prescale (sg / sd carry s over it); B2 is f32 transposed [r][D].
+struct lorax {
+    int on, r;                              // on: this row's slot has an expert LoRA here
+    int dbg;                                // profiling (QZ_LX_DBG at load): bits skip decode steps
+    float sg, sd;                           // s / prescale(B13), s / prescale(A2)
+    gjobs lx; int nlx;                      // u13 = [A1; A3] x on the ffn input planes (2r rows)
+    const __half * b13;                     // [NE][2][r][FFL]: gate (0) and up (1) B, transposed
+    const __half * a2;                      // [NE][r][FFL]
+    const float * b2;                       // [r][D]
+    float * u13;                            // [2r]
+    float * dgu;                            // [NE_USED][2][FFL]: the gate / up deltas by pick slot
+    float * u2;                             // [NE_USED][r]: A2_{e_k} h_k per pick
+};
+struct loraj {
+    int any;                                // the application's LoRA phases run (same in every row of a launch)
+    gjobs la; int nla;                      // u = A x for q / gate / k / v / rel (32-row groups)
+    lorab b[5]; int nb;                     // y += s B u into QR / GR / KR / VR / RR
+    gjobs lo; int nlo;                      // attn_output: u = A_c o_c
+    lorab bo; int on;                       // PART0 += s B u, then the push
+    int xany;                               // the expert LoRA phases run (same in every row of a launch)
+    lorax x;
+};
 __device__ __forceinline__ void d_gemv(const gjobs & J, int b, float * yp) {
     const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
     int k = 0;

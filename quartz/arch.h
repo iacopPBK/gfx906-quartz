@@ -20,6 +20,8 @@ struct qz_ctx {
     // the server's session id (x-session-id) for the next generate: when set, the
     // prefix cache's owner tags come from it instead of the prompt (0c)
     std::string owner_req;      // written by the engine thread only (from the request)
+    int lora_req = -1;          // the running request's adapter (-1: none) and scale (engine thread only)
+    float lora_scale_req = 1.f;
     // qz_set_owner's value for the old calls (qz_generate*), copied into each request at
     // submit: the caller's thread never touches owner_req, which the engine thread reads
     std::mutex owner_mu;
@@ -55,6 +57,7 @@ struct qz_ctx {
         sched.generate = [this](qz_req & r) {
             owner_req = r.owner;
             req_slice = r.slice;
+            lora_req = r.lora; lora_scale_req = r.lora_scale;
             req_id = r.id;
             req_emitted = (int) r.emitted.size();
             req_schema = r.schema;
@@ -128,6 +131,8 @@ struct qz_ctx {
     virtual bool batchable(const qz_req &) const { return false; }
     virtual void decode_batch(qz_req * const *, int) {}
     virtual int    vision_attach(const char *) { return -1; }
+    virtual int    lora_load(const char *, float) { return -1; }   // runtime adapters: the id, or -1
+    virtual int    lora_unload(int) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     // a cached image, without waiting for the running request; -1 when it has to be encoded
     virtual int    image_find(const void *, size_t, int *, int *) { return -1; }

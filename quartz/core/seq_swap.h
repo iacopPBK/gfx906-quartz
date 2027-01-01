@@ -202,7 +202,7 @@ inline bool qz_seq_park(qz_seq_store & seq, const qz_seq_swap_hooks & hk,
                        const std::vector<int32_t> & prompt, const std::string & owner_req, int req_id,
                        const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
                        std::vector<int> & tab, const std::function<void(int, void *)> & put_blob,
-                       const std::vector<uint64_t> * prompt_keys = nullptr) {
+                       const std::vector<uint64_t> * prompt_keys = nullptr, uint64_t gen_tag = 0) {
     if (!can) return false;
     // the prompt rows' keys: the token ids, or the arch's own (an image row: its image's
     // content hash, as its generate keys the prompt)
@@ -213,8 +213,9 @@ inline bool qz_seq_park(qz_seq_store & seq, const qz_seq_swap_hooks & hk,
     // the owner tag as the arch's run path takes it: the session id, else the prompt's head
     const uint64_t owner = owner_req.empty() ? qz_pcache::owner_of(keys, hk.boundary)
                                              : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
-    for (int32_t g : gen) keys.push_back((uint64_t) (uint32_t) g);
-    if (stop == 1) keys.push_back((uint64_t) (uint32_t) stop_id);
+    // gen_tag: the arch's key tag of the stream (an adapter's: its prompt keys carry it too)
+    for (int32_t g : gen) keys.push_back((uint64_t) (uint32_t) g ^ gen_tag);
+    if (stop == 1) keys.push_back((uint64_t) (uint32_t) stop_id ^ gen_tag);
     const int f = (int) keys.size() - 1;
     const int hint = stop == 5 ? qz_seq_store::HINT_CONT
                    : (stop == 0 || stop == 1) ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;

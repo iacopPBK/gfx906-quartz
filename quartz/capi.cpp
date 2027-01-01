@@ -218,3 +218,16 @@ void qz_destroy(qz_ctx * c) {
 }
 
 }
+
+int qz_lora_load(qz_ctx * c, const char * path, float scale) {
+    if (!c || !path) return -1;
+    int rc = -1;
+    c->sched.exclusive([&] { rc = c->lora_load(path, scale); });
+    return rc;
+}
+int qz_lora_unload(qz_ctx * c, int id) {
+    if (!c) return -1;
+    int rc = -1;
+    c->sched.exclusive([&] { rc = c->lora_unload(id); });
+    return rc;
+}

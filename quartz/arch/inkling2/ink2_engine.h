@@ -36,6 +36,8 @@ struct ink2_card {
     float * QR, * GR, * RR, * SK, * KR, * VR, * DK, * DV, * TB, * PART[2], * H, * WTS, * LOG;
     __half * qh;                              // q as f16 * log2(e)/sqrt(HD), what attention reads
     int * IDS;
+    float * LU = nullptr;                     // LoRA scratch (per row): u = A x per target [LORA_NT][LORA_RMAX], then the
+                                              // expert LoRA's u13 [2 LORA_XRMAX], u2 [NE_USED][LORA_XRMAX], dgu [NE_USED][2][FFL]
     unsigned char * aq[4]; float * as[4];      // input planes: Q, K, V, then the ffn / head input
     unsigned char * oq; float * os;           // attention output planes [QL]
     float * apart = nullptr; int * acnt = nullptr;   // attention split partials / counters
@@ -174,6 +176,7 @@ struct ink2_engine {
         add(f32(QL / 4)); add(f32(QL / 32));
         add(f32(NE_USED * FFL / 4)); add(f32(NE_USED * FFL / 32));
         add(f32(QZ_TOPK_NB * QZ_TOPK * 2));
+        add(f32(LORA_NT * LORA_RMAX + (2 + NE_USED) * LORA_XRMAX + NE_USED * 2 * FFL));    // LU
         // the per-token activations above are replicated VR times. Row r of any of them is
         // (char *) p + r * rs, and row 0 is the decode's buffers (ink2_verify.h).
         const size_t aneed = need;
@@ -205,6 +208,7 @@ struct ink2_engine {
         K.oq = (unsigned char *) nx_(); K.os = (float *) nx_();
         K.hq = (unsigned char *) nx_(); K.hs = (float *) nx_();
         K.tk = (float2 *) nx_();
+        K.LU = (float *) nx_();
         o = K.rs * VR;                             // the KV caches / histories are not replicated
         for (int s = 0; s < NAPP; s++)
             if (!is_full(slot_phys(s))) { K.kc[s] = (__half *) nx_(); K.vc[s] = (__half *) nx_(); }
@@ -240,13 +244,15 @@ struct ink2_engine {
         if (K.ncu < 2 * CG) { fprintf(stderr, "inkling2: card %d: %d CUs, the persistent decode needs %d\n", c, K.ncu, 2 * CG); return false; }
         {
             ICHECK(hipFuncSetAttribute((const void *) ink2_cycle, hipFuncAttributeMaxDynamicSharedMemorySize, CYC_LDS));
-            ICHECK(hipFuncSetAttribute((const void *) ink2_verify, hipFuncAttributeMaxDynamicSharedMemorySize, VER_LDS));
+            ICHECK(hipFuncSetAttribute((const void *) ink2_verify<false>, hipFuncAttributeMaxDynamicSharedMemorySize, VER_LDS));
+            ICHECK(hipFuncSetAttribute((const void *) ink2_verify<true>, hipFuncAttributeMaxDynamicSharedMemorySize, VER_LDS));
             ICHECK(hipFuncSetAttribute((const void *) k_mix<1>, hipFuncAttributeMaxDynamicSharedMemorySize, MIX_LDS));
             ICHECK(hipFuncSetAttribute((const void *) k_mix<3>, hipFuncAttributeMaxDynamicSharedMemorySize, MIX_LDS));
             ICHECK(hipFuncSetAttribute((const void *) k_mix<4>, hipFuncAttributeMaxDynamicSharedMemorySize, MIX_LDS));
             const qz_resident_kernel ks[] = {{(const void *) ink2_cycle, CYC_LDS, "ink2_cycle"},
-                                             {(const void *) ink2_verify, VER_LDS, "ink2_verify"}};
-            if (!qz_resident(qz_dev_of(c), ks, 2, K.ncu, 512)) return false;
+                                             {(const void *) ink2_verify<false>, VER_LDS, "ink2_verify"},
+                                             {(const void *) ink2_verify<true>, VER_LDS, "ink2_verify<lora>"}};
+            if (!qz_resident(qz_dev_of(c), ks, 3, K.ncu, 512)) return false;
         }
         cyc_args & A = K.ca;
         A.ev = K.embd.v; A.es = K.embd.s; A.embd_norm = K.embd_norm; A.eps = hp.eps;
@@ -303,6 +309,75 @@ struct ink2_engine {
             for (int j = 1; j < QZ_NC; j++) ICHECK(hipStreamWaitEvent(C[c].st, C[(c + j) % QZ_NC].ev, 0));
         }
     }
+
+    // ---- LoRA adapters (ink2_lora.h loads them). Target t of physical layer il on card c:
+    // A as Q8 planes [r][K_c] (K_c: the card's contraction, all of D except attn_output's
+    // half) and B f32 [N_c][r] (N_c: the card's rows; all of D for attn_output).
+    struct lora_w { qw A; float * B = nullptr; };
+    // the expert part on card c, layer il: A13 = [A1; A3] Q8 [2 rx][D]; b13 [NE][2][rx][FFL] and
+    // a2 [NE][rx][FFL] f16 times 1 / ig, 1 / id; b2 f32 [rx][D]
+    struct lora_xw { qw A13; __half * b13 = nullptr, * a2 = nullptr; float * b2 = nullptr; float ig = 1.f, id = 1.f; bool on = false; };
+    struct lora_ad {
+        int rk[LORA_NT] = {}; float st[LORA_NT] = {};   // per target: rank, s (scale * alpha / r)
+        bool has[LORA_NT] = {}; lora_w w[2][NL][LORA_NT];
+        int rx = 0; float sx = 0.f; bool hasx = false; lora_xw xw[2][NL];
+        std::vector<void *> bufs[2];
+    };
+    std::vector<lora_ad *> loras;             // by adapter id; nullptr once unloaded
+    // per sequence slot (0: the live sequence, 1 ..: the batch slots): its adapter id (-1:
+    // none) and the request's scale on it
+    std::vector<int> sl_lid = std::vector<int>(INK_SLOTS + 1, -1);
+    std::vector<float> sl_ls = std::vector<float>(INK_SLOTS + 1, 1.f);
+    gjobs gjv(const std::vector<gjob> & js, int & nb) {
+        gjobs J{};
+        int g = 0;
+        for (const gjob & j : js) { J.j[J.n] = j; g += (j.N + 31) / 32; J.j[J.n].g1 = g; J.n++; }
+        nb = g;
+        return J;
+    }
+    // e.lr for adapter lid at scale ls (-1: none), row 0's pointers (shift_appk moves them)
+    void lora_fill(int c, appk & e, int lid, float ls) {
+        e.lr = loraj{};
+        e.lr.x.dbg = qz_env_int("QZ_LX_DBG", 0);   // profiling: bits skip LoRA steps (decode and verify)
+        e.lr.x.dbg = qz_env_int("QZ_LX_DBG", 0);   // profiling: bits skip LoRA steps (decode and verify)
+        ink2_card & K = C[c];
+        float * const U = K.LU;
+        e.lr.x.u13 = U + LORA_NT * LORA_RMAX; e.lr.x.u2 = e.lr.x.u13 + 2 * LORA_XRMAX;
+        e.lr.x.dgu = e.lr.x.u13 + (2 + NE_USED) * LORA_XRMAX;
+        if (lid < 0 || lid >= (int) loras.size() || !loras[lid]) return;
+        const lora_ad & ad = *loras[lid];
+        const int ip = e.ip, ik = e.nna == 3 ? 1 : 0, iv = e.nna == 3 ? 2 : 0;
+        loraj & lr = e.lr;
+        float * const ys[LORA_NT] = {K.QR, K.GR, K.KR, K.VR, nullptr, K.RR};
+        const int inp[LORA_NT] = {0, 0, ik, iv, 0, 0}, Ns[LORA_NT] = {QL, QL, KVL, KVL, D, HQL * DREL};
+        std::vector<gjob> la;
+        for (int t : {0, 1, 2, 3, 5}) {
+            if (!ad.has[t]) continue;
+            const lora_w & w = ad.w[c][ip][t];
+            la.push_back(job(w.A, K.aq[inp[t]], K.as[inp[t]], U + t * LORA_RMAX));
+            lr.b[lr.nb++] = lorab{w.B, U + t * LORA_RMAX, ys[t], Ns[t], ad.rk[t], ad.st[t] * ls};
+        }
+        if (!la.empty() || ad.has[4] || ad.hasx) lr.any = 1;
+        lr.la = gjv(la, lr.nla);
+        if (ad.has[4]) {
+            const lora_w & w = ad.w[c][ip][4];
+            lr.lo = gjv({job(w.A, K.oq, K.os, U + 4 * LORA_RMAX)}, lr.nlo);
+            lr.bo = lorab{w.B, U + 4 * LORA_RMAX, K.PART[0], D, ad.rk[4], ad.st[4] * ls};
+        }
+        const lora_xw & x = ad.xw[c][ip];
+        if (ad.hasx && x.on) {
+            lorax & X = lr.x;
+            X.on = 1; lr.xany = 1; X.r = ad.rx;
+            X.sg = ad.sx * ls * x.ig; X.sd = ad.sx * ls * x.id;
+            X.lx = gjv({job(x.A13, K.aq[3], K.as[3], X.u13)}, X.nlx);
+            X.b13 = x.b13; X.a2 = x.a2; X.b2 = x.b2;
+        }
+    }
+    static void sh_lora(loraj & l, size_t o);
+    // Sequence slot sl runs adapter lid (-1: none) at scale ls from its next round: slot 0's
+    // decode table and its verify rows, or batch slot sl's verify rows, are rebuilt. The
+    // engine thread calls it between launches.
+    void set_lora(int sl, int lid, float ls);
 
     // ---- the token's 48 layer applications as a table of appk (ink2_cycle.h), built once
     // per card and walked by the persistent kernel. Only pos, tau and the cache row vary.
@@ -449,6 +524,7 @@ struct ink2_engine {
                 A.nvalid = C[c].nvalid; A.softcap = hp.softcap;
             }
             if (c == 0 && dtap) for (int k = 0; k < 3; k++) tab[0][DSPARK_VISIT[k]].tap = dtap + (size_t) k * D;
+            for (appk & e : tab[c]) lora_fill(c, e, sl_lid[0], sl_ls[0]);
             C[c].ca.napp = (int) tab[c].size();
             if (!tab_d[c]) ICHECK(hipMalloc(&tab_d[c], tab[c].size() * sizeof(appk)));
             ICHECK(hipMemcpy(tab_d[c], tab[c].data(), tab[c].size() * sizeof(appk), hipMemcpyHostToDevice));
@@ -510,6 +586,7 @@ struct ink2_engine {
         sh_cjob(e.cb.j[0], o);
         sh_njob(e.nb.j[0], o);
         if (e.tap) e.tap = vtap + (size_t) r * 4 * D + (e.tap - dtap);
+        sh_lora(e.lr, o);
     }
     // ---- batch slots: sequences the verify runs beside the live one
     int nslot = 0;                                 // slots 1 .. nslot allocated
@@ -615,6 +692,7 @@ struct ink2_engine {
                     for (int a = 0; a < napp; a++) {
                         appk & e = vtab[c][((size_t) sl * VR + r) * napp + a];
                         e = tab[c][a];
+                        if (sl) lora_fill(c, e, sl_lid[sl], sl_ls[sl]);
                         shift_appk(e, r, (size_t) r * o);
                         if (sl) retarget(c, e, sl);
                     }
@@ -665,12 +743,15 @@ struct ink2_engine {
             }
         }
         tv.sb[ns] = nr;
+        bool lora = false;                         // a row on an adapter: the LoRA kernel
+        for (int s = 0; s < ns; s++) lora |= sl_lid[S[s].sl] >= 0;
         for (int r = nr; r < VR; r++) { tv.tau[r] = 1.f; tv.p[r] = tv.p[nr - 1]; }
         for (int c = 0; c < QZ_NC; c++) {
             ink2_card & K = C[c];
             ICHECK(hipSetDevice(qz_dev_of(c)));
             ICHECK(hipMemsetAsync(K.vbst, 0, VBS_N * sizeof(unsigned int), K.st));
-            hipLaunchKernelGGL(ink2_verify, dim3(K.ncu), dim3(512), VER_LDS, K.st, K.vbst, (const vargs *) K.vargs_d, tv, 1, nr);
+            if (lora) hipLaunchKernelGGL(ink2_verify<true>, dim3(K.ncu), dim3(512), VER_LDS, K.st, K.vbst, (const vargs *) K.vargs_d, tv, 1, nr);
+            else      hipLaunchKernelGGL(ink2_verify<false>, dim3(K.ncu), dim3(512), VER_LDS, K.st, K.vbst, (const vargs *) K.vargs_d, tv, 1, nr);
             ICHECK(hipGetLastError());
             qz_topk_rows<<<dim3(QZ_TOPK_NB, nr), 256, 0, K.st>>>(K.LOGV, K.nvalid, K.id0, K.vtk);
             const size_t n2 = (size_t) VR_W * QZ_TOPK_NB * QZ_TOPK;

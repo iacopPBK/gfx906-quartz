@@ -854,7 +854,8 @@ static __global__ __launch_bounds__(256) void k_pf_tiles2(const int * start, int
 // from the chunk's row planes through the sorted pair list, as gate_up needs them;
 // otherwise they are already slot-major, as down has them. Blocks past the count exit.
 // Fused SITU output of gate_up: int8 planes [NGRP_FF][np][128] plus scales.
-struct pf_situo { unsigned char * q = nullptr; float * qs = nullptr; int np = 0; float beta = 0.f, lb = 0.f; };
+struct pf_situo { unsigned char * q = nullptr; float * qs = nullptr; int np = 0; float beta = 0.f, lb = 0.f;
+                  const float * dgu = nullptr; };   // expert LoRA: [np][2][FFL] gate / up deltas by pair slot
 
 template <int BN, int GATHER, int NTT, int FS = 0, bool K_DIV4 = false, bool HALF_OUT = false>
 static __device__ __forceinline__ void moe_gemm_body(
@@ -999,7 +1000,11 @@ static __device__ __forceinline__ void moe_gemm_body(
         const int j0 = bx * 32;
         for (int i = t; i < BN * 32; i += 256) {
             const int slot = i / 32, jj = i % 32;
-            const float g = sm.f.a[jj][slot], u = sm.f.u[slot * 32 + (jj ^ (slot & 31))];
+            float g = sm.f.a[jj][slot], u = sm.f.u[slot * 32 + (jj ^ (slot & 31))];
+            if (so.dgu && slot < cnt) {
+                const float * dg = so.dgu + (size_t) (tl.y + slot) * GUL + j0 + jj;
+                g += dg[0]; u += dg[FFL];
+            }
             const float x = so.beta * tanhf(g / so.beta) * sigm(g) * (so.lb * tanhf(u / so.lb));
             const float amax = qz_amax32(fabsf(x));
             if (slot < cnt) {
@@ -1091,6 +1096,61 @@ static __global__ __launch_bounds__(256, BN <= 8 ? 4 : (BN == 16 ? 3 : 2)) void 
     moe_gemm_body<BN, GATHER, NTT, FS, K_DIV4>(tm[by], bx, W, sw, perm, Ag, sag, Mp, K, C, ldc, N, so);
 }
 
+// LoRA up-projections: Y[t][n] += s * B[n] . U[t] for the chunk's m rows (z: the target)
+struct pflb { const float * B; const float * U; float * Y; int N, r, ldy; float s; };
+struct pflbs { pflb t[LORA_NT]; };
+// The same as a tiled f32 GEMM: a block takes 64 rows t x 64 outputs n, U and B staged in
+// LDS 32 k at a time, a thread 4 x 4 outputs. B's (n, k) at B[n bn + k bk] (the attention
+// B is [N][r], the expert down B2 is [r][D]), U's (t, k) at U[t ldu + k].
+struct pflg { const float * B; const float * U; float * Y; int N, r, ldu, ldy, bn, bk; float s; };
+struct pflgs { pflg t[LORA_NT]; };
+static __global__ __launch_bounds__(256) void k_pf_lora_g(pflgs J, int m) {
+    const pflg & L = J.t[blockIdx.z];
+    const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    if (n0 >= L.N || t0 >= m) return;
+    __shared__ float su[32][65], sb[32][65];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < L.r; k0 += 32) {
+        for (int i = tid; i < 64 * 32; i += 256) {
+            const int rr = i / 32, kk = i % 32, k = k0 + kk;
+            const int t = t0 + rr, n = n0 + rr;
+            su[kk][rr] = t < m && k < L.r ? L.U[(size_t) t * L.ldu + k] : 0.f;
+            sb[kk][rr] = n < L.N && k < L.r ? L.B[(size_t) n * L.bn + (size_t) k * L.bk] : 0.f;
+        }
+        __syncthreads();
+        #pragma unroll 8
+        for (int kk = 0; kk < 32; kk++) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) { a[i] = su[kk][ty * 4 + i]; b[i] = sb[kk][tx * 4 + i]; }
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                #pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int t = t0 + ty * 4 + i;
+        if (t >= m) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int n = n0 + tx * 4 + j;
+            if (n < L.N) L.Y[(size_t) t * L.ldy + n] += L.s * acc[i][j];
+        }
+    }
+}
+static __global__ __launch_bounds__(256) void k_pf_lora_b(pflbs J, int m) {
+    const pflb & L = J.t[blockIdx.z];
+    const int n = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (n >= L.N || t >= m) return;
+    const float * u = L.U + (size_t) t * L.r, * b = L.B + (size_t) n * L.r;
+    float acc = 0.f;
+    for (int k = 0; k < L.r; k++) acc = fmaf(b[k], u[k], acc);
+    L.Y[(size_t) t * L.ldy + n] += L.s * acc;
+}
 // Dense projections as packed 64x64 Q8 GEMMs (up to 8 jobs in one launch, zero empty
 // blocks, 8-way L2-grouped dispatch across token tiles). C2, when set (P2P row-parallel
 // partial), streams a second copy straight into the peer's inbox. All dense K are multiples of 128.
@@ -1171,6 +1231,122 @@ static __global__ __launch_bounds__(256, 4) void k_pf_dgemm8(dgjobs J, int m, in
                                               g.W, g.sw, nullptr, g.A, g.as, Mp, g.K, g.C, g.ldc, g.N, pf_situo{}, g.C2);
 }
 
+// Expert LoRA over the chunk's sorted pairs p (expert ids[perm[p]], row perm[p] / NE_USED):
+// the gate / up deltas into the fused SITU, then the down input's A2 h_p and the down delta
+// sd B2 v_p added to the pair's down output before the weighted reduce.
+struct pflx { const __half * b13, * a2; const float * b2; const float * u13; float * v; float * dgu;
+              const int * perm, * ids; int r, np; float sg, sd; };
+static __global__ __launch_bounds__(256) void k_pf_lx_gu(pflx X) {
+    const int p = blockIdx.x, t = blockIdx.y * 256 + threadIdx.x;
+    if (t >= 2 * FFL) return;
+    const int pr = X.perm[p], row = pr / NE_USED, e = X.ids[pr], h = t / FFL, j = t % FFL;
+    const __half * bb = X.b13 + ((size_t) (e * 2 + h) * X.r) * FFL + j;
+    const float * u = X.u13 + (size_t) row * 2 * X.r + h * X.r;
+    float a = 0.f;
+    for (int i = 0; i < X.r; i++) a = fmaf(__half2float(bb[(size_t) i * FFL]), u[i], a);
+    X.dgu[(size_t) p * 2 * FFL + t] = X.sg * a;
+}
+// The same two steps grouped by expert over the MoE tile lists ({expert, first pair, count
+// <= 64}): a block loads its expert's B (or A2) tile once for the tile's pairs, 4 x 4 per thread.
+// gate / up: block (n tile of 64 within h, tile); u13 rows gathered through perm.
+static __global__ __launch_bounds__(256) void k_pf_lx_gu_t(pflx X, const int4 * tm, const int * ntl) {
+    if ((int) blockIdx.y >= *ntl) return;
+    const int4 tl = tm[blockIdx.y];
+    const int e = tl.x, p0 = tl.y, cnt = tl.z, r = X.r;
+    const int nt = blockIdx.x, h = nt / (FFL / 64), j0 = (nt % (FFL / 64)) * 64;
+    __shared__ float sb[LORA_XRMAX][65], su[LORA_XRMAX][65];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const __half * bb = X.b13 + ((size_t) (e * 2 + h) * r) * FFL + j0;
+    for (int i = tid; i < r * 64; i += 256) {
+        const int k = i / 64, jj = i % 64;
+        sb[k][jj] = __half2float(bb[(size_t) k * FFL + jj]);
+        const int pp = jj;                                           // pair index in the tile
+        const int row = pp < cnt ? X.perm[p0 + pp] / NE_USED : 0;
+        su[k][pp] = pp < cnt ? X.u13[(size_t) row * 2 * r + h * r + k] : 0.f;
+    }
+    __syncthreads();
+    float acc[4][4] = {};
+    for (int k = 0; k < r; k++) {
+        float a[4], b[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) { a[i] = su[k][ty * 4 + i]; b[i] = sb[k][tx * 4 + i]; }
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+            #pragma unroll
+            for (int q = 0; q < 4; q++) acc[i][q] = fmaf(a[i], b[q], acc[i][q]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int pp = ty * 4 + i;
+        if (pp >= cnt) continue;
+        float * o = X.dgu + (size_t) (p0 + pp) * 2 * FFL + h * FFL + j0 + tx * 4;
+        #pragma unroll
+        for (int q = 0; q < 4; q++) o[q] = X.sg * acc[i][q];
+    }
+}
+// v[p][i] = A2_e[i] . h_p: block = tile, all r outputs (<= 64), the FFL contraction 32 at a time
+static __global__ __launch_bounds__(256) void k_pf_lx_v_t(pflx X, const unsigned char * q, const float * qs, const int4 * tm, const int * ntl) {
+    if ((int) blockIdx.y >= *ntl) return;
+    const int4 tl = tm[blockIdx.y];
+    const int e = tl.x, p0 = tl.y, cnt = tl.z, r = X.r;
+    __shared__ float sa[32][65], sh[32][65];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < FFL; k0 += 32) {
+        for (int i = tid; i < 64 * 32; i += 256) {
+            const int rr = i / 32, kk = i % 32, j = k0 + kk;
+            sa[kk][rr] = rr < r ? __half2float(X.a2[((size_t) e * r + rr) * FFL + j]) : 0.f;
+            float hv = 0.f;
+            if (rr < cnt) {
+                const size_t dd = (size_t) (j / 128) * X.np + p0 + rr;
+                hv = (float) (signed char) q[dd * 128 + j % 128] * qs[dd * 4 + (j % 128) / 32];
+            }
+            sh[kk][rr] = hv;
+        }
+        __syncthreads();
+        #pragma unroll 8
+        for (int kk = 0; kk < 32; kk++) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) { a[i] = sh[kk][ty * 4 + i]; b[i] = sa[kk][tx * 4 + i]; }
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                #pragma unroll
+                for (int c = 0; c < 4; c++) acc[i][c] = fmaf(a[i], b[c], acc[i][c]);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int pp = ty * 4 + i;
+        if (pp >= cnt) continue;
+        #pragma unroll
+        for (int c = 0; c < 4; c++) { const int ii = tx * 4 + c; if (ii < r) X.v[(size_t) (p0 + pp) * r + ii] = acc[i][c]; }
+    }
+}
+static __global__ __launch_bounds__(256) void k_pf_lx_v(pflx X, const unsigned char * q, const float * qs) {
+    const int p = blockIdx.x, w = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int e = X.ids[X.perm[p]];
+    for (int i = w; i < X.r; i += 4) {
+        const __half * a = X.a2 + ((size_t) e * X.r + i) * FFL;
+        float acc = 0.f;
+        for (int j = lane; j < FFL; j += 64) {
+            const size_t dd = (size_t) (j / 128) * X.np + p;
+            acc = fmaf(__half2float(a[j]), (float) (signed char) q[dd * 128 + j % 128] * qs[dd * 4 + (j % 128) / 32], acc);
+        }
+        for (int o = 32; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 64);
+        if (lane == 0) X.v[(size_t) p * X.r + i] = acc;
+    }
+}
+static __global__ __launch_bounds__(256) void k_pf_lx_dn(pflx X, float * yd) {
+    const int p = blockIdx.x, o = blockIdx.y * 256 + threadIdx.x;
+    if (o >= D) return;
+    const float * v = X.v + (size_t) p * X.r;
+    float d = 0.f;
+    for (int i = 0; i < X.r; i++) d = fmaf(X.b2[(size_t) i * D + o], v[i], d);
+    yd[(size_t) p * D + o] += X.sd * d;
+}
+
 // Per row, the weighted sum of its pairs' partials in the router's selection order. That
 // order fixes the rounding and there are no atomics, so the sum is deterministic.
 // out2, when set (P2P), writes a second copy straight into the peer's inbox.
@@ -1212,6 +1388,8 @@ struct pf_card {
     float * Gb;                        // [4][PF_M][GRANK]
     float * F, * FN, * PART[2];        // [PF_M][D]
     float * PARTP[2][QZ_NC - 1];       // the other cards' PART[buf], pushed here: slot k-1 holds peer (me+k)%NC's
+    float * LU;                        // LoRA u = A x: [LORA_NT][PF_M][LORA_RMAX]
+    float * LXU, * LXV, * DGU;         // expert LoRA: u13 [PF_M][2 XRMAX], v [PF_NP][XRMAX], gate / up deltas [PF_NP][2 FFL]
     float * QR, * GR, * Q, * RR, * SK, * KR, * VR, * DK, * DV, * TB;
     pf_plane INP[3], FF, AT;           // input planes (K = D), ffn (K = D), attn output (K = QL)
     unsigned char * APQ; float * APS;  // per-pair situ planes [PF_NP][FFL], [PF_NP][FFL/32]
@@ -1293,6 +1471,9 @@ struct ink2_pf {
         for (int i = 0; i < 1 + 1 + 2 + 8; i++) f(MD);                       // X P OUT BLK
         f(3 * MD); f(4 * MD); f(4 * MD); f(4 * (size_t) PF_M * 2);           // IN MSG CT RINV
         f(4 * (size_t) PF_M * GRANK); f(MD); f(MD); f(MD); f(MD);             // Gb F FN PART x2
+        f((size_t) LORA_NT * PF_M * LORA_RMAX);                               // LU
+        f((size_t) PF_M * 2 * LORA_XRMAX); f((size_t) PF_NP * LORA_XRMAX);    // LXU LXV
+        f((size_t) PF_NP * 2 * FFL);                                          // DGU
         f((size_t) PF_M * QL); f((size_t) PF_M * QL); f((size_t) PF_M * QL);  // QR GR Q
         f((size_t) PF_M * (HQL * DREL)); f((size_t) PF_M * HQL);              // RR SK
         f((size_t) PF_M * KVL); f((size_t) PF_M * KVL);                       // KR VR
@@ -1320,6 +1501,8 @@ struct ink2_pf {
         b.IN = (float *) nx(); b.MSG = (float *) nx(); b.CT = (float *) nx(); b.RINV = (float *) nx();
         b.Gb = (float *) nx(); b.F = (float *) nx(); b.FN = (float *) nx();
         for (auto & q : b.PART) q = (float *) nx();
+        b.LU = (float *) nx();
+        b.LXU = (float *) nx(); b.LXV = (float *) nx(); b.DGU = (float *) nx();
         b.QR = (float *) nx(); b.GR = (float *) nx(); b.Q = (float *) nx(); b.RR = (float *) nx(); b.SK = (float *) nx();
         b.KR = (float *) nx(); b.VR = (float *) nx(); b.DK = (float *) nx(); b.DV = (float *) nx(); b.TB = (float *) nx();
         b.GP = (float *) nx(); b.YD = (float *) nx(); b.APS = (float *) nx(); b.WTS = (float *) nx();
@@ -1363,6 +1546,56 @@ struct ink2_pf {
         else if (m <= 16) k_pf_dgemm16<<<dim3(J.off[n], 1), 256, 0, E->C[c].st>>>(J, m);
         else if (m <= 32) k_pf_dgemm32<<<dim3(J.off[n], 1), 256, 0, E->C[c].st>>>(J, m);
         else              k_pf_dgemm<<<dim3(J.off[n], (m + 63) / 64), 256, 0, E->C[c].st>>>(J, m);
+    }
+    // The selected slot's LoRA on application (card c, layer ip): u = A x as Q8 GEMMs on the
+    // projections' own input planes, then y += s B u. Targets: 0 q, 1 gate, 2 k, 3 v (in:
+    // their planes, y: their outputs) or 4 attn_output (attention planes into PART[buf]).
+    void lora(int c, int ip, bool out, const pf_plane * pl, float * const * ys, const int * ldy, int m) {
+        const int lid = E->sl_lid[0];
+        if (lid < 0 || lid >= (int) E->loras.size() || !E->loras[lid]) return;
+        const auto & ad = *E->loras[lid];
+        pf_card & b = B[c];
+        std::vector<dgjob> J;
+        pflbs L{};
+        int n = 0, mx = 0, maxN = 0;
+        static const int TS[2][5] = {{0, 1, 2, 3, 5}, {4, -1, -1, -1, -1}};
+        for (int q = 0; q < 5; q++) {
+            const int t = TS[out][q];
+            if (t < 0 || !ad.has[t]) continue;
+            const auto & w = ad.w[c][ip][t];
+            const int i = out ? 0 : q, r = ad.rk[t];
+            float * U = b.LU + (size_t) t * PF_M * LORA_RMAX;
+            J.push_back(djob(w.A, pl[i].q, pl[i].s, U, r));
+            L.t[n] = pflb{w.B, U, ys[i], out ? D : (t < 2 ? QL : t < 4 ? KVL : HQL * DREL), r, ldy[i], ad.st[t] * E->sl_ls[0]};
+            mx = std::max(mx, r); maxN = std::max(maxN, L.t[n].N);
+            n++;
+        }
+        if (!n) return;
+        hipStream_t st = E->C[c].st;
+        dgemm_v(c, J, m);
+        pflgs G{};
+        for (int q = 0; q < n; q++) G.t[q] = pflg{L.t[q].B, L.t[q].U, L.t[q].Y, L.t[q].N, L.t[q].r, L.t[q].r, L.t[q].ldy, L.t[q].r, 1, L.t[q].s};
+        k_pf_lora_g<<<dim3((maxN + 63) / 64, (m + 63) / 64, n), 256, 0, st>>>(G, m);
+    }
+    // dgemm's packing for a job list built at run time
+    void dgemm_v(int c, const std::vector<dgjob> & js, int m) {
+        dgjobs J{};
+        int n = 0;
+        J.off[0] = 0;
+        for (const dgjob & g : js) {
+            J.j[n] = g;
+            J.off[n + 1] = J.off[n] + (g.N + 63) / 64;
+            n++;
+        }
+        J.n = n;
+        if (!n) return;
+        if (m <= 32) k_pf_dgemm32<<<dim3(J.off[n], (m + 31) / 32), 256, 0, E->C[c].st>>>(J, m);
+        else k_pf_dgemm<<<dim3(J.off[n], (m + 63) / 64), 256, 0, E->C[c].st>>>(J, m);
+    }
+    // the slot's adapter adapts attn_output on this card (its partial changes after the GEMM)
+    bool lora_out() const {
+        const int lid = E->sl_lid[0];
+        return lid >= 0 && lid < (int) E->loras.size() && E->loras[lid] && E->loras[lid]->has[4];
     }
     void normq1(int c, const float * x, const float * w, pf_plane & pl, int m, float * outf = nullptr) {
         pfnq A{};
@@ -1460,6 +1693,13 @@ struct ink2_pf {
             else        moe_gemm<64, 0, GG>(b, st, W, aq, as, Mp, K, C, ldc, N, yt, tm, ntl, so);
         }
     }
+    // f(tm, ntl, grid rows) for each of the MoE tile lists moe() runs (A, then B and C by bn)
+    template <class F> void lx_tiles(int c, int bn, int yt, F f) {
+        pf_card & b = B[c];
+        f(b.TM, b.NTL, yt);
+        if (bn >= 32) f(b.TM + TM_B, b.NTL + 1, NE);
+        if (bn == 64) f(b.TM + TM_C, b.NTL + 2, NE);
+    }
     void moe(int c, int bn, int gather, const qw & W, const unsigned char * aq, const float * as, int Mp, int K,
              float * C, int ldc, int N, int yt, const pf_situo & so = pf_situo{}) {
         ICHECK(hipSetDevice(qz_dev_of(c)));
@@ -1533,6 +1773,12 @@ struct ink2_pf {
                                 djob(L.rel, b.INP[0].q, b.INP[0].s, b.RR, HQL * DREL), djob(L.k, b.INP[1].q, b.INP[1].s, b.KR, KVL),
                                 djob(L.v, b.INP[2].q, b.INP[2].s, b.VR, KVL), djob(L.sink, b.INP[0].q, b.INP[0].s, b.SK, HQL),
                                 djob(L.kcp, b.INP[1].q, b.INP[1].s, b.DK, HKVL * NCONV), djob(L.vcp, b.INP[2].q, b.INP[2].s, b.DV, HKVL * NCONV)}, m);
+            {
+                const pf_plane pl[5] = {b.INP[0], b.INP[0], b.INP[ik], b.INP[ivv], b.INP[0]};
+                float * const ys[5] = {b.QR, b.GR, b.KR, b.VR, b.RR};
+                const int ld[5] = {QL, QL, KVL, KVL, HQL * DREL};
+                lora(c, ip, false, pl, ys, ld, m);
+            }
             // head post with clips, tau and bias tables, then the K/V convs into the cache
             pfhp h{};
             h.qr = b.QR; h.rr = b.RR; h.kr = b.KR; h.vr = b.VR;
@@ -1555,7 +1801,18 @@ struct ink2_pf {
             t.pos0 = pos0; t.full = full; t.oq = b.AT.q; t.os = b.AT.s;
             t.rv = b.TB; t.relb = L.relb; t.sk = b.SK;
             k_pf_fattn<1, true><<<dim3((m + 31) / 32, HQL), 512, 0, st>>>(t, m);
-            dgemm(c, {djob(L.out, b.AT.q, b.AT.s, b.PART[buf], D, peer_out(c, buf))}, m);
+            if (lora_out()) {       // the GEMM without its peer copy, the LoRA, then the push (P2P)
+                dgemm(c, {djob(L.out, b.AT.q, b.AT.s, b.PART[buf], D)}, m);
+                const pf_plane pl[1] = {b.AT};
+                float * const ys[1] = {b.PART[buf]};
+                const int ld[1] = {D};
+                lora(c, ip, true, pl, ys, ld, m);
+                if (float * po = peer_out(c, buf))
+                    ICHECK(hipMemcpyPeerAsync(po, qz_dev_of((c + 1) % QZ_NC), b.PART[buf], qz_dev_of(c),
+                                              (size_t) m * D * sizeof(float), st));
+            } else {
+                dgemm(c, {djob(L.out, b.AT.q, b.AT.s, b.PART[buf], D, peer_out(c, buf))}, m);
+            }
         }
         if (!pdirect()) push_part(buf, m);
         E.exchange();
@@ -1615,8 +1872,30 @@ struct ink2_pf {
             moe_tiles(c, bn);
             pf_situo so;            // SITU fused into the gate_up GEMM's epilogue, feeding the down GEMM's planes
             so.q = b.APQ; so.qs = b.APS; so.np = np; so.beta = E.hp.situ_beta; so.lb = E.hp.situ_lin_beta;
+            // the slot's expert LoRA on this layer
+            const int lid = E.sl_lid[0];
+            const auto * ad = lid >= 0 && lid < (int) E.loras.size() ? E.loras[lid] : nullptr;
+            const auto * xw = ad && ad->hasx && ad->xw[c][ip].on ? &ad->xw[c][ip] : nullptr;
+            pflx X{};
+            if (xw) {
+                const float ls = ad->sx * E.sl_ls[0];
+                X = pflx{xw->b13, xw->a2, xw->b2, b.LXU, b.LXV, b.DGU, b.PERM, b.IDS, ad->rx, np, ls * xw->ig, ls * xw->id};
+                dgemm(c, {djob(xw->A13, b.FF.q, b.FF.s, b.LXU, 2 * ad->rx)}, m);
+                lx_tiles(c, bn, yt, [&](const int4 * tm, const int * ntl, int ny) {
+                    k_pf_lx_gu_t<<<dim3(2 * FFL / 64, ny), 256, 0, st>>>(X, tm, ntl);
+                });
+                so.dgu = b.DGU;
+            }
             moe(c, bn, 1, L.gu, b.FF.q, b.FF.s, PF_M, D, nullptr, GUL, GUL, yt, so);
             moe(c, bn, 0, L.dn, b.APQ, b.APS, np, FFL, b.YD, D, D, yt);
+            if (xw) {
+                lx_tiles(c, bn, yt, [&](const int4 * tm, const int * ntl, int ny) {
+                    k_pf_lx_v_t<<<dim3(1, ny), 256, 0, st>>>(X, b.APQ, b.APS, tm, ntl);
+                });
+                pflgs G{};
+                G.t[0] = pflg{X.b2, X.v, b.YD, D, X.r, X.r, D, 1, D, X.sd};
+                k_pf_lora_g<<<dim3((D + 63) / 64, (np + 63) / 64, 1), 256, 0, st>>>(G, np);
+            }
             k_pf_moe_reduce<<<m, 256, 0, st>>>(b.YD, b.INV, b.WTS, b.PART[buf2], peer_out(c, buf2));
         }
         if (!pdirect()) push_part(buf2, m);

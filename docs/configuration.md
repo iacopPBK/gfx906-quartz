@@ -27,6 +27,9 @@ stay bit-equal to each other. A build rather than a switch so the f16 build's ke
 | `--drafter` | unset | Draft GGUF: DSpine for Qwen3.8, DSpark for Inkling, DFlash2 for Qwen4 (`--dspine` is an alias) |
 | `--check-drafter` | off | Validate the Qwen4 target and DFlash2 draft GGUF from `--model` and `--drafter`, then exit before GPU setup. Exit code 0 means the files passed preflight. |
 | `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling, `pixtral` for NemoChonk); enables image input |
+| `--lora NAME=PATH[:SCALE]` | none | Load a LoRA adapter at start (repeatable, Inkling). See [server.md](server.md#lora-adapters) |
+| `--lora-default NAME[:SCALE]` | none | The adapter of requests that name none |
+| `--lora-dir` | unset | `POST /lora-adapters/load` reads adapters from this directory only; unset: loading over HTTP is off |
 | `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |
 | `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair). Only NemoChonk supports `--mmproj` on four cards. Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
 | `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; with a key set (`QZ_API_KEY_FILE` below) every endpoint but `/health` asks for it |

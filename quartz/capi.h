@@ -134,6 +134,7 @@ typedef struct qz_req_c {
     const qz_sampling_c * smp;          // null: greedy
     const char * owner;                 // as qz_set_owner: null / empty derives it from the prompt
     qz_emit_cb cb; void * user;
+    int lora1; float lora_scale;        // the adapter: its id + 1 (0: the base model), its scale
 } qz_req_c;
 // everything is copied at submit: the caller's arrays can go away. Returns the request
 // id (> 0), or -1 when the ctx is being destroyed. The argument checks of qz_generate
@@ -156,6 +157,12 @@ int      qz_wait(qz_ctx * c, int id, qz_stats * out);
 // qz_abort aborts its call. An id that already ended changes nothing.
 void     qz_abort_id(qz_ctx * c, int id);
 
+// LoRA adapters (inkling2: llama.cpp's adapter GGUF, attention and routed-expert targets).
+// load returns the adapter id (or -1); scale multiplies alpha / rank. A request picks one
+// with qz_req_c.lora1 = id + 1. unload drops it (the sequences on it go back to the base).
+// Both run on the engine thread between requests.
+int      qz_lora_load(qz_ctx * c, const char * path, float scale);
+int      qz_lora_unload(qz_ctx * c, int id);
 // the scheduler's depth for the server's /stats (the accessor behind `queued`): the
 // requests waiting in the queue, and the requests running (the solo one, the batch's
 // members, and the members the batch driver still reads after its leave). Counted under
