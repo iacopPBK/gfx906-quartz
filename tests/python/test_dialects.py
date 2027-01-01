@@ -113,5 +113,48 @@ class Inkling(Case):
         self.assertEqual(self.run_both(self.d, t, complete=False), ("", body, []))
 
 
+
+class Repair(unittest.TestCase):
+    TOOLS = [{"type": "function", "function": {"name": "set_light", "parameters": {
+        "type": "object", "required": ["entity"], "properties": {
+            "entity": {"type": "string"}, "color": {"type": "array"}, "opts": {"type": "object"},
+            "note": {"type": "string"}, "level": {"type": ["integer", "null"]}, "area": {"type": "string"}}}}}]
+
+    def fix(self, args, name="set_light", tools=None):
+        call = {"id": "c", "type": "function", "function": {
+            "name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}}
+        dialects.repair_calls([call], self.TOOLS if tools is None else tools)
+        return call["function"]["arguments"]
+
+    def test_string_holding_json(self):
+        got = json.loads(self.fix({"entity": "l.a", "color": "[255, 0, 0]", "opts": '{"fade": 2}'}))
+        self.assertEqual(got, {"entity": "l.a", "color": [255, 0, 0], "opts": {"fade": 2}})
+
+    def test_string_parameter_is_never_parsed(self):
+        args = {"entity": "l.a", "note": '{"kept": "as text"}'}
+        self.assertEqual(json.loads(self.fix(args)), args)
+
+    def test_empty_optionals_are_dropped(self):
+        got = json.loads(self.fix({"entity": "l.a", "area": "", "opts": None, "color": None}))
+        self.assertEqual(got, {"entity": "l.a"})
+
+    def test_required_and_nullable_are_kept(self):
+        args = {"entity": "", "level": None}
+        self.assertEqual(json.loads(self.fix(args)), args)
+
+    def test_undeclared_parameter_is_kept(self):
+        args = {"entity": "l.a", "extra": None, "other": "[1]"}
+        self.assertEqual(json.loads(self.fix(args)), args)
+
+    def test_left_as_written(self):
+        for raw in ('{"entity": "l.a", ', "[1, 2]", '"text"'):     # not a JSON object
+            self.assertEqual(self.fix(raw), raw)
+        raw = '{"entity":"l.a"}'                                    # nothing to fix: the same text
+        self.assertEqual(self.fix(raw), raw)
+        args = {"color": "[1]"}                                     # a tool the request does not have
+        self.assertEqual(json.loads(self.fix(args, name="other")), args)
+        self.assertEqual(json.loads(self.fix(args, tools=[])), args)
+
+
 if __name__ == "__main__":
     unittest.main()

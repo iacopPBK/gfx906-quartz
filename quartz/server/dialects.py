@@ -12,6 +12,52 @@ def _call(name, args):
             "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)}}
 
 
+def repair_calls(calls, tools):
+    """Fit parsed tool calls to the request's tool schemas, in place: an object or array
+    parameter the model wrote as a JSON string is parsed, and an optional parameter sent
+    as null or "" is left out (clients that validate the call reject both; Home
+    Assistant's Ollama integration makes the same two fixes). A parameter the schema
+    types as string is never parsed, a required or nullable one is never dropped, and
+    arguments that are not a JSON object go through as the model wrote them."""
+    schemas = {}
+    for t in tools or []:
+        f = t.get("function", t) if isinstance(t, dict) else {}
+        p = (f.get("parameters") or {}) if isinstance(f, dict) else {}
+        props, req = (p.get("properties"), p.get("required")) if isinstance(p, dict) else (None, None)
+        schemas[f.get("name") if isinstance(f, dict) else None] = (
+            props if isinstance(props, dict) else {}, set(req) if isinstance(req, list) else set())
+
+    def types(schema):
+        ty = schema.get("type") if isinstance(schema, dict) else None
+        return set(ty) if isinstance(ty, list) else ({ty} if ty else set())
+
+    for c in calls or []:
+        fn = c.get("function") if isinstance(c, dict) else None
+        if not isinstance(fn, dict) or fn.get("name") not in schemas:
+            continue
+        try:
+            args = json.loads(fn.get("arguments"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(args, dict):
+            continue
+        props, required = schemas[fn["name"]]
+        fixed = {}
+        for k, v in args.items():
+            ty = types(props.get(k))
+            if (v is None or v == "") and k in props and k not in required and "null" not in ty:
+                continue
+            if isinstance(v, str) and ty and "string" not in ty and v.strip()[:1] in ("[", "{"):
+                try:
+                    v = json.loads(v)
+                except ValueError:
+                    pass
+            fixed[k] = v
+        if fixed != args:
+            fn["arguments"] = json.dumps(fixed, ensure_ascii=False)
+    return calls
+
+
 def _param_types(tools):
     """JSON schema type per function name and parameter, from the request's tools."""
     types = {}

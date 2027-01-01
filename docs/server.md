@@ -191,6 +191,10 @@ server log, not a dropped connection.
 ## Responses
 
 - Reasoning comes back in `reasoning_content`, separate from `content`.
+- A parsed call is fitted to its tool's schema: an object or array parameter the model
+  wrote as a JSON string is parsed, and an optional parameter sent as `null` or `""` is
+  left out. String parameters, required and nullable ones, and arguments that are not a
+  JSON object are left as the model wrote them.
 - Tool calls are parsed from the output into `tool_calls` when the request has
   `tools`, with `finish_reason: "tool_calls"` when the model stopped on its own;
   without `tools` the call text stays in `content`, on both models. An answer cut

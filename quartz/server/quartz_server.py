@@ -2090,6 +2090,7 @@ class Handler(BaseHTTPRequestHandler):
         complete = st.stop == 1                  # the model ended on its own: not cut at max_new or a stop string
         if chat:
             reasoning, content, calls = self.eng.dialect.parse(text, think_open, req.get("tools"), complete)
+            dialects.repair_calls(calls, req.get("tools"))
             msg = {"role": "assistant", "content": content if (content or not calls) else None}
             if reasoning is not None:
                 msg["reasoning_content"] = reasoning
@@ -2220,6 +2221,7 @@ class Handler(BaseHTTPRequestHandler):
             return lambda s: send({"index": 0, "delta": {key: s}, "finish_reason": None})
 
         def send_calls(calls):
+            dialects.repair_calls(calls, tools)
             return send({"index": 0, "delta": {"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]},
                          "finish_reason": None})
 
