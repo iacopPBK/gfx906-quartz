@@ -52,10 +52,14 @@ __device__ __forceinline__ unsigned int qz_s_load_glc(const unsigned int * p) {
     return r;
 }
 __device__ __forceinline__ void qz_s_store_glc(unsigned int * p, unsigned int v) {
+    v = (unsigned int) __builtin_amdgcn_readfirstlane(v);
     asm volatile("s_store_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : : "s"(v), "s"(p) : "memory");
 }
 __device__ __forceinline__ void qz_s_store2_glc(unsigned int * p0, unsigned int v0,
                                                 unsigned int * p1, unsigned int v1) {
+    // the values are wave-uniform: name them as scalars (this clang leaves a VGPR in an "s" operand otherwise)
+    v0 = (unsigned int) __builtin_amdgcn_readfirstlane(v0);
+    v1 = (unsigned int) __builtin_amdgcn_readfirstlane(v1);
     asm volatile(
         "s_store_dword %0, %1, 0x0 glc\n\t"
         "s_store_dword %2, %3, 0x0 glc\n\t"
